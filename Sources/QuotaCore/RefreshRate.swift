@@ -40,7 +40,6 @@ public enum QuotaText {
     }
 
     public static func volume(_ bytes: Int64, unit: VolumeUnit) -> String {
-        if bytes > 0 && bytes <= (unit.bytes - 1) / 100 { return "<0.01" }
-        return Amount.text(bytes, factor: unit.bytes, places: 2)
+        Amount.volume(Decimal(bytes), in: unit)
     }
 }

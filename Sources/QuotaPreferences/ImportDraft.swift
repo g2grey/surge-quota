@@ -13,6 +13,14 @@ struct ImportDraft: Identifiable {
     var fetched = false
     var needsNodeReview: Bool { !draft.plan.nodeIDs.isEmpty }
 
+    struct Fields: Equatable {
+        let draft: PlanDraft
+        let day: Int
+        let selected: Bool
+    }
+
+    var fields: Fields { Fields(draft: draft, day: day, selected: selected) }
+
     init(_ source: ImportCandidate, at date: Date = Date()) {
         id = source.id
         matched = source.matched
@@ -43,15 +51,17 @@ struct ImportDraft: Identifiable {
         draft.value.quota > 0 && draft.used == draft.value.quota
     }
 
+    var hasReset: Bool { draft.plan.fixedReset?.valid ?? (1...31).contains(day) }
+
     func staleReading(at now: Date = Date()) -> Bool {
-        (1...31).contains(day) && draft.staleReading(at: now, day: day)
+        hasReset && draft.staleReading(at: now, day: draft.plan.fixedReset == nil ? day : nil)
     }
 
     var selection: ImportSelection? {
-        guard selected, matched > 0, (1...31).contains(day), draft.validationError == nil,
+        guard selected, matched > 0, hasReset, draft.validationError == nil,
               !staleReading() else { return nil }
         var plan = draft.value
-        plan.day = day
+        if plan.fixedReset == nil { plan.day = day }
         return ImportSelection(plan: plan, used: draft.used, sourceID: id, confirmedNameMatch: needsNodeReview)
     }
 

@@ -1,5 +1,22 @@
 import Foundation
 
+/// Parse once with the same rules for the host preview and the actual request.
+/// Never decode an escaped host into text that could look like a path or credentials.
+public enum SubscriptionLink {
+    public static func parse(_ text: String) -> URL? {
+        let input = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard input.utf8.count <= 8192, !input.contains(where: { $0.isWhitespace || $0.isNewline }),
+              let url = URL(string: input, encodingInvalidCharacters: false),
+              url.scheme?.lowercased() == "https", let host = url.host(percentEncoded: true),
+              !host.isEmpty, !host.contains("%"), url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+
+    public static func host(_ text: String) -> String? {
+        parse(text)?.host(percentEncoded: true)
+    }
+}
+
 /// Preview-only information. Never serialize sources or carry subscription URLs into the ledger.
 public struct ImportCandidate: Identifiable, Equatable, Sendable {
     public var id: String

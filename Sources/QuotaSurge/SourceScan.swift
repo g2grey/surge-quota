@@ -135,12 +135,7 @@ struct SourceScan: Sendable {
     }
 
     static func link(_ text: String) -> URL? {
-        let input = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard input.utf8.count <= 8192, !input.contains(where: { $0.isWhitespace || $0.isNewline }),
-              let url = URL(string: input, encodingInvalidCharacters: false),
-              url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty,
-              url.user == nil, url.password == nil else { return nil }
-        return url
+        SubscriptionLink.parse(text)
     }
 
     /// Bind a manual review to the observed nodes, memberships and opaque direction

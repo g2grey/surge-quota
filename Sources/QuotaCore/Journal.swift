@@ -5,6 +5,7 @@ public struct Snapshot: Sendable {
     public let revision: Int
     public let editVersions: [UUID: Int]
     public let notices: [Notice]
+    public var calibration: CalibrationFeedback?
 }
 
 public enum Edit: Sendable {
@@ -12,7 +13,9 @@ public enum Edit: Sendable {
     case addPlans([ImportSelection], Sample)
     case delete(UUID)
     case order([UUID])
+    case setPinned(UUID, Bool)
     case options(Options)
+    case clearAppearances
 }
 
 /// All disk IO and read-modify-write operations are run serially off the UI actor.
@@ -28,7 +31,9 @@ public actor Journal {
 
     public init(file: StateFile) throws {
         self.file = file
-        state = try file.load()
+        var initial = try file.load()
+        initial.options.syncThemeSlots(initial.ledger.plans)
+        state = initial
     }
 
     public func current() -> Snapshot {
@@ -40,6 +45,7 @@ public actor Journal {
         try Task.checkCancellation()
         var next = state
         var notices: [Notice] = []
+        var calibration: CalibrationFeedback?
         switch change {
         case let .save(plan, used, sample):
             if let stamp {
@@ -50,9 +56,10 @@ public actor Journal {
             } else if state.ledger.accounts[plan.id] != nil {
                 throw LedgerError.staleEdit
             }
-            notices = try next.ledger.save(plan, used: used, sample: sample, now: now,
-                                           reminders: state.options.reminders, boundary: boundary,
-                                           allowTruncation: allowTruncation)
+            (notices, calibration) = try next.ledger.saveWithFeedback(
+                plan, used: used, sample: sample, now: now, reminders: state.options.reminders,
+                boundary: boundary, allowTruncation: allowTruncation
+            )
         case let .addPlans(items, sample):
             notices = try next.ledger.addPlans(items, sample: sample, now: now,
                                               reminders: state.options.reminders, boundary: boundary)
@@ -64,9 +71,19 @@ public actor Journal {
                 throw StorageError.invalid
             }
             next.ledger.plans = order.compactMap { id in plans.first { $0.id == id } }
+        case let .setPinned(id, pinned):
+            guard let index = next.ledger.plans.firstIndex(where: { $0.id == id }) else {
+                throw LedgerError.staleEdit
+            }
+            next.ledger.plans[index].pinned = pinned
+        case .clearAppearances:
+            for index in next.ledger.plans.indices {
+                next.ledger.plans[index].appearance = nil
+            }
         case let .options(options):
             next.options = options
         }
+        next.options.syncThemeSlots(next.ledger.plans)
         try persist(next)
         state = next
         revision += 1
@@ -75,9 +92,12 @@ public actor Journal {
         case let .addPlans(items, _):
             for item in items { editVersions[item.plan.id] = revision }
         case let .delete(id): editVersions[id] = nil
-        case .order, .options: break
+        case .clearAppearances:
+            for plan in next.ledger.plans { editVersions[plan.id] = revision }
+        case .order, .setPinned, .options: break
         }
-        return Snapshot(state: state, revision: revision, editVersions: editVersions, notices: notices)
+        return Snapshot(state: state, revision: revision, editVersions: editVersions, notices: notices,
+                        calibration: calibration)
     }
 
     public func record(_ sample: Sample, revision expected: Int, boundary: Date?) throws -> Snapshot? {

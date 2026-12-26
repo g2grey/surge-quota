@@ -53,7 +53,7 @@ final class ProviderSession: ObservableObject {
 
     func apply(_ model: PreferencesModel, id: UUID, finish: @escaping () -> Void) {
         guard preview != nil, task == nil else { return }
-        run(model) {
+        run(model, submitting: true) {
             try await model.onProviderApply(id)
             try Task.checkCancellation()
             model.onProviderClear()
@@ -63,9 +63,15 @@ final class ProviderSession: ObservableObject {
         }
     }
 
-    private func run(_ model: PreferencesModel, operation: @escaping @MainActor () async throws -> Void) {
+    private func run(_ model: PreferencesModel, submitting: Bool = false,
+                     operation: @escaping @MainActor () async throws -> Void) {
+        let session = submitting ? model.editor : nil
+        if let session { model.report(session, busy: true) }
         message = nil
         task = Task {
+            defer {
+                if let session { model.report(session, busy: false) }
+            }
             do {
                 try Task.checkCancellation()
                 try await operation()

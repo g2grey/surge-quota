@@ -19,6 +19,12 @@ struct PlanDraft: Equatable {
         prefixes = plan.prefixes.joined(separator: ", ")
     }
 
+    // The input mode alone is not saved and does not count as an edit.
+    func hasChanges(from original: Plan) -> Bool {
+        let start = PlanDraft(original)
+        return plan != original || limit != start.limit || prefixes != start.prefixes || !reading.isEmpty
+    }
+
     /// A format or unit change must not make an old reading look current.
     mutating func setReading(_ value: String, at date: Date) {
         if input.isEmpty { readingStarted = date }
@@ -27,7 +33,7 @@ struct PlanDraft: Equatable {
     }
 
     func staleReading(at now: Date = Date(), day: Int? = nil) -> Bool {
-        guard let readingStarted else { return false }
+        guard let readingStarted, plan.fixedReset?.valid != false else { return false }
         var schedule = plan
         if let day { schedule.day = day }
         return Cycle(plan: schedule, at: readingStarted) != Cycle(plan: schedule, at: now)
@@ -73,6 +79,9 @@ struct PlanDraft: Equatable {
             return tr("请仅输入名称或前缀，不要粘贴链接", "Enter a name or prefix without a URL")
         }
         guard result.quota > 0 else { return tr("请输入大于零的总额度", "Enter a positive allowance") }
+        guard result.fixedReset?.valid != false else {
+            return tr("请设置 1～365 天的周期及已知重置日期", "Choose 1–365 days and a known reset date")
+        }
         guard reading.isEmpty || used != nil else {
             return tr("用量须为 0 到总额之间的数字", "Enter an amount between zero and your allowance")
         }

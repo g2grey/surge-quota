@@ -2,76 +2,134 @@
 
 # Surge Quota
 
-[简体中文](README.md) · [Install](#install) · [Quick start](#quick-start) · [FAQ](#faq) · [Changelog](CHANGELOG.md#english) · [Releases and feedback](#releases-and-feedback)
+[简体中文](README.md) · [Download](https://github.com/g2grey/surge-quota/releases/latest) · [Install](#install) · [Quick start](#quick-start) · [Setup options](#setup-options) · [Everyday use](#everyday-use) · [Upgrade and uninstall](#upgrade-and-uninstall) · [FAQ](#faq) · [Changelog](CHANGELOG.md#english)
 
-See how much data each Surge plan has left in your Mac’s menu bar. Click for a side-by-side comparison of your **remaining data** and the **time left before each reset**.
+See how much data you have left on up to three Surge plans in the Mac menu bar. Open the panel to compare **data left** with **time until reset** for every plan.
 
 ![Three menu bar styles and the detail panel. North has 80% left, Lake 28% and Pine 60%.](docs/images/overview-en.png)
 
-Lake has 28% of its data left with 35% of its billing cycle to go. Its orange bar falls short of the vertical time marker, so usage is ahead of pace. The screenshots show fictional plans in version 1.0.0.
+The bar shows the share of data left. The vertical marker shows the share of the cycle left. Lake has 28% of its data left with 52% of the cycle still to go, so the panel flags it as **Ahead of pace**. All plans shown here are fictional.
 
-- See up to three plans in the menu bar and all of them in the panel. Each has its own allowance, unit, reset day, time and time zone.
-- Import several plans from the active profile, paste a subscription link or add a plan manually. Adjust usage with either the amount used or the balance.
-- Readings refresh more often during heavy transfers. Optional alerts cover low balance, high usage and exhausted allowances.
-
-Surge Quota is an independent open-source project unaffiliated with Surge. Install and run Surge Mac separately.
+Surge Quota is an independent open-source app with no affiliation to Surge. It reads local statistics without changing your Surge configuration. **Usage is an estimate. Your provider’s records determine your bill.**
 
 ## Install
 
-The app targets **Apple silicon** and **macOS 14 or later**. It uses the command-line tool bundled with Surge Mac. Version 1.0.0 was tried on macOS 27.3.1 with Surge Mac 6.13.1. Other combinations remain unverified.
+This guide covers **Surge Quota 1.3.0**. The app requires **Apple silicon** and **macOS 14 or later**. Install and run Surge Mac first. Surge Quota uses the command-line tool bundled with it. It was tested on macOS 27.3.1 with Surge Mac 6.13.1. Other combinations remain unverified.
 
-1. In the repository’s **Releases**, look for the app archive ending in `-arm64.zip` and its matching `.zip.sha256` file. If no app archive is available, [build from source](#build-from-source). The automatic `Source code (zip)` archive contains source files only.
-2. Save both files in one folder. Open Terminal in that folder and verify the checksum. Replace the example filename with the one you downloaded. Expect `OK`. Stop if verification fails.
+> **Upgrading?** [Quit and back up the old app and its data](#upgrade-and-uninstall) before replacing it. Versions up to 1.2.0 cannot open the ledger if any plan uses **Fixed days**.
+
+1. On [GitHub Releases](https://github.com/g2grey/surge-quota/releases/latest), download the app archive ending in `-arm64.zip` and its matching `.zip.sha256` file. The `Source code (zip)` archive is for [building from source](#build-from-source).
+2. Put just those two files in a new folder. Open Terminal in that folder and run the command below. Check that the output names your app archive and ends in `OK`. Stop if verification fails.
 
    ```sh
-   shasum -a 256 -c SurgeQuota-1.0.0-3-arm64.zip.sha256
+   shasum -a 256 -c SurgeQuota-*-arm64.zip.sha256
    ```
 
-3. Unzip the app, drag `Surge Quota.app` to Applications and open it. Settings opens on first launch. After that, use the menu bar at the top of the screen. The app has no persistent Dock icon.
+3. Unzip the archive, drag `Surge Quota.app` to Applications and open it. Settings opens on first launch. After that, use the menu bar at the top of the screen. The app has no persistent Dock icon.
 
-The current packaging script uses an **ad-hoc signature without Apple notarization**. A matching checksum verifies file contents but cannot establish the publisher’s identity. If macOS blocks the app, keep your security settings in place and consult [Apple’s guidance](https://support.apple.com/en-us/102445) or build from source.
+The app is **ad-hoc signed and has not been notarized by Apple**. A matching checksum verifies file contents but cannot establish the publisher’s identity. If macOS blocks the app, keep your security settings in place and consult [Apple’s guidance](https://support.apple.com/en-us/102445) or build from source.
 
 ## Quick start
 
-1. In **Settings → Plans**, choose **Import from Surge**. The app scans the active profile and combines groups that share a subscription source. Review the plan names and proxy counts, then deselect any plans you want to skip.
-2. Choose **Fetch Allowance & Usage** or enter values yourself. Only an explicit fetch contacts the selected HTTPS subscriptions. Check the allowance and unit, then pick each monthly reset day. The defaults are GiB and midnight in your local time zone.
-3. Click **Import Selected**. Leave usage blank if you don’t know it yet. The menu bar shows `—` until you set a starting value. Enter `0` only if you know you have used no data this cycle.
-4. Open the menu bar panel and click **Adjust**. Enter the provider’s reading for data used or remaining. Surge must be available so the app can establish a baseline when you save.
+If each subscription has its own group in Surge, follow these steps. If you only have a mixed group, see [Add Manually](#setup-options).
+
+1. In **Settings → Plans**, choose **Import from Surge**. The app scans the active profile locally and combines groups that share a subscription source. Check the names and proxy counts. Select only the plans you want.
+2. **Choose GB or GiB before entering the allowance and current usage.** Changing units converts existing numbers. You can also click **Fetch Allowance & Usage**. This makes one HTTPS request per selected eligible source and fills only blank fields. **Leave unknown usage blank. Enter `0` only if you know you have used no data this cycle.**
+3. Choose a [reset cycle](#reset-cycles) for each plan, review the values and click **Import Selected**. If the starting usage is accurate, you’re done. [Adjust usage](#adjust-usage) with a fresh reading if you see `—` or the estimate differs from your provider’s records.
 
 <details>
-<summary>See a three-plan import</summary>
+<summary>See an example with three plans</summary>
 
-![Import preview with proxy counts, allowances, usage, units and reset days for three fictional plans.](docs/images/import-en.png)
+![North and Pine reset monthly. Lake resets every 30 days. All three have an allowance and current usage.](docs/images/import-en.png)
 
 </details>
 
-If no independent sources appear, try **Paste Link → Read Subscription**. When only names match, check each listed proxy before confirming. Different providers can reuse names. If you’re unsure, cancel and choose **Add Manually → Matching** to select groups, individual proxies or name prefixes.
+## Setup options
 
-Change the menu bar style, alert thresholds and login behavior in **Settings → General**. Alerts and launch at login are off by default.
+| Your situation | What to choose in Settings → Plans |
+| --- | --- |
+| Each provider has a separate subscription group | **Import from Surge**. If the same proxies also appear in a mixed group, import only the separate sources. |
+| You only have a mixed group or want to assign proxies yourself | **Add Manually**. Set the name, unit, allowance and reset cycle. Under **Matching**, choose groups, name prefixes or individual proxies. |
+| You want to avoid contacting providers | Import from Surge and enter the numbers yourself, or add a plan manually. You can skip fetching in either case. |
+| Direct import is unavailable and you have a trusted HTTPS link | **More → Paste Subscription Link…**. Read the privacy note below first. |
 
-**Check an existing plan** · Choose **Adjust → More options…**. For a plan bound to one independent subscription in the active profile, review the current host, click **Fetch usage**, check the difference and choose **Apply reading**. Each fetch contacts just that provider. For expired links, ambiguous assignments or different allowances, enter usage manually.
+<details>
+<summary>How to split a mixed group between two plans</summary>
 
-**Local agents** · Choose **Settings → General → Copy executable path**. The built-in [Agent CLI](docs/DEVELOPMENT.md#agent-cli) needs no installation. It can query usage by default. Enabling writes lets other processes running as your macOS user calibrate usage too.
+Suppose the proxy names start with `North-` or `Lake-`. Add North manually, enter `North-` under **Matching → Name prefixes**, review the matches and save. Repeat with `Lake-` for Lake. Leave the mixed group unselected for both plans.
 
-## Usage and privacy
+If the names have no distinct prefix, select individual proxies. Those selections take priority over groups and prefixes. If two plans claim the same proxy at the same priority, the app stops counting that proxy until you resolve the conflict.
 
-Surge Quota estimates usage for **monthly plans with a 1× traffic rate**. It adds uploads and downloads proxied by this Mac, including gateway traffic, and excludes direct connections. Other devices using a subscription independently, per-proxy multipliers and provider billing rules can cause differences. **Use your provider’s figures for billing.** Lowering a plan’s allowance clips recorded usage to the new limit. Raising the limit later cannot restore the excess.
+</details>
 
-Surge Quota requires no account. Routine metering never contacts your provider or changes Surge settings. A local JSON file stores plan names, prefixes, readings and settings. The app does not save subscription links or raw proxy lists. See [Privacy](PRIVACY.md#english).
+**Subscription URLs may include access tokens. Keep them private, including when using an AI assistant.** Pasting alone sends no request. Verify the host before clicking **Read Subscription**. The app does not save the URL. If only names match, review every local proxy before confirming. Different providers can reuse names. When in doubt, cancel and add the plan manually.
+
+### Reset cycles
+
+Choose **Monthly** for the same day each month. Use day 1 for calendar months. For **Fixed days**, enter an interval of 1–365 days and one known reset date, past or upcoming. **A subscription expiry date does not tell you when data resets.**
+
+For example, after a reset on January 31, 2026, a monthly plan set to day 31 resets on **February 28**. A 30-day plan resets on **March 2**. The default is midnight in your local time zone. Check the provider’s time zone, time and next reset date.
+
+### Get help from an AI assistant
+
+1. Choose **Settings → Plans → Copy setup prompt**. For an existing plan, choose **Copy usage prompt** under **Usage**. Only instructions are copied.
+2. Paste the prompt into an assistant you trust. You can stick to text guidance. The prompt asks the assistant to explain the risks, ask separately and wait for “Check once” before running one read-only query. **The assistant may upload or store the results.** These cover matches for all candidate sources or allowances, usage and status for all saved plans.
+3. Review the suggestions yourself. You decide whether to contact a provider and save changes. The prompt cannot restrict the assistant’s permissions. Its behavior depends on the model and tools it uses. You can leave CLI writes off. [Review the privacy risks](PRIVACY.md#english).
+
+## Everyday use
+
+- **Check balances.** Hover over the menu bar for balances and countdowns. Right-click or Control-click to refresh local readings or change styles. In the panel, hover over a bar for a daily budget or over a countdown for the exact reset time.
+- **Choose visible plans.** Drag to reorder plans under **Settings → Plans**. Click the pin to keep a plan visible. The menu bar shows the first three pinned plans in list order, or the first three plans if none are pinned.
+- **Alerts and login.** In **Settings → General**, choose alerts for low balances, high usage or exhausted allowances. You can also enable **Open at login**. Both notifications and Open at login are off by default.
+- **Update checks.** **Settings → General → Allow update checks** is off by default. While off, the app sends no update requests. When enabled, it checks GitHub automatically at most once every 24 hours. You can also check manually. A notice appears when you open the panel. Skip that version or click **View** to open the release page. The app never downloads or installs updates automatically.
+
+### Adjust usage
+
+Click **Adjust** in the panel and enter your provider’s latest used or remaining amount for this cycle. The app calculates the other value. Surge must be available when you save so the app can count from this new starting point. Adjustments leave Surge statistics intact.
+
+To check online, choose **Adjust → More options…**. Under **Check with provider**, verify the host and click **Fetch usage**. This contacts just that source. Review the reading, time and difference before deciding whether to click **Apply reading**.
+
+### Appearance and colors
+
+Under **Settings → Appearance**, choose System, Celadon, Tide, Dusk or Custom. New installations start with Celadon. Upgrades keep existing colors. You can change the menu bar style, warning colors and high usage threshold here. By default, the bar changes color when data trails time by 5 percentage points. At 10 points, the panel shows **Ahead of pace**.
+
+<details>
+<summary>See Tide with a custom color for one plan</summary>
+
+![Appearance settings. North and Lake follow the global theme. Pine uses its own color.](docs/images/appearance-en.png)
+
+Choose a plan under **Plan colors** or click its color dot in the plan list. Use the system color picker or a six-digit HEX value for the panel bar, menu bar progress and text. Low-contrast choices temporarily fall back to system colors. Switching themes keeps individual colors. Confirm **Use global for all** to clear them together.
+
+</details>
+
+## Metering and privacy
+
+The app adds uploads and downloads at a 1× rate for proxies it can assign to a plan on this Mac. This includes gateway traffic forwarded through the Mac and excludes direct connections. Independent usage on other devices, proxy multipliers and billing rules can cause differences. **Lowering the allowance discards any usage above the new limit. Raising it again cannot restore that usage.**
+
+No account is required. Plan names, prefixes, readings and settings stay in a local, unencrypted JSON file under your macOS account. The app does not save proxy lists or subscription URLs. Routine metering does not contact providers. [Read the privacy guide](PRIVACY.md#english).
+
+The built-in CLI needs no separate installation. Choose **Settings → General → Copy executable path**. Programs running under your macOS account can query usage by default. Enabling writes also lets them adjust usage. See the [Agent CLI reference](docs/DEVELOPMENT.md#agent-cli).
+
+## Upgrade and uninstall
+
+1. **Back up.** Quit Surge Quota and keep a copy of the old app. In Finder, press ⇧⌘G and enter `~/Library/Application Support/Surge Quota/`. Copy the entire folder to a safe place. All app copies under one macOS account share a ledger.
+2. **Upgrade.** [Verify the download](#install) and replace the app. Leave the data folder in place. Open the new version and check your plans, usage, reset cycles and settings.
+3. **If you need to roll back**, quit and save a separate copy of the latest data first. Versions up to 1.2.0 cannot read a ledger with fixed-day plans. Saving all plans as monthly restores the earlier format. A changed billing period requires recalibration. An older app may drop newer appearance settings when saving. If you need the pre-upgrade backup, restore the old app and its matching data folder while the app is closed. This discards readings recorded since that backup.
+
+**Uninstall.** Disable **Open at login**, quit the app and remove it. Local data stays in place unless you [delete it separately](PRIVACY.md#english).
 
 ## FAQ
 
 | What you see | What to check |
 | --- | --- |
-| No plans or usage on import | Only the active profile is scanned. Mixed-source groups cannot be bound automatically. Overlaps with existing plans skip the entire row. Links must return a recognizable Surge profile or proxy list. For expiring links, redirects or missing usage fields, enter values or add a plan manually. |
+| Missing plans or skipped rows | Check that Surge is running with the right profile. Mixed groups cannot be split automatically. An overlap with a saved plan skips the entire row. See [setup options](#setup-options). |
+| Missing or outdated provider usage | Providers may omit usage, delay updates or limit access times. Redirects are rejected. A pasted link must return a recognizable Surge profile or proxy list. Leave unknown usage blank and enter it later. |
+| Provider check unavailable | Save pending edits. The plan must fully match one independent HTTPS source without prefixes or manual proxy selections. Adjust manually if the link expired, ownership is unclear or the allowance differs. |
+| The assistant only gives instructions | Prompts include a read-only command only when the app is at `/Applications/Surge Quota.app`. The assistant also needs local execution capability and your consent. |
 | Readings update slowly | The idle interval is about 60 seconds. At 1 MB/s or more across assigned proxies it drops to about 5 seconds, or 1 second with the panel open. It returns to idle after 15 seconds below the threshold. Click Refresh in the panel to check now. |
 | `—` or “Set starting usage” | Enter the current reading. If the Mac slept through a reset or sampling stopped, the app avoids assigning the entire gap to the new cycle. |
-| `!` or “Check usage” | Open the panel for details. Resolve proxy conflicts in Matching. For a counter gap, check the current reading. If only the live stream is unavailable, periodic sampling can continue. |
+| `!` or “Check usage” | Click the warning for details. Resolve proxy conflicts in Matching. For a counter gap, check usage. If only the live stream is unavailable, periodic sampling can continue. |
 | `Ⅱ` | Check that Surge is running, check the last sample time and click **Retry**. |
-
-**Update or roll back** · Quit the app and keep the old copy and a backup of `~/Library/Application Support/Surge Quota/`. All copies under the same macOS account share the ledger. Before rolling back, save the latest data and check format compatibility. Restoring a backup may lose subsequent usage.
-
-**Uninstall** · Disable **Open at login**, quit and remove the app. Local data stays on the Mac until you [remove it separately](PRIVACY.md#english).
 
 ## Build from source
 
@@ -87,7 +145,7 @@ See [Product behavior](docs/PRD.md) and [Technical design and tests](docs/DEVELO
 
 Surge Quota is a personal project. The GitHub repository shares source code and release notes for selected stable versions. Day-to-day development happens elsewhere. There is no fixed release schedule.
 
-You’re welcome to [report bugs or suggest improvements](CONTRIBUTING.md#english) through GitHub Issues. The maintainer considers feedback as time permits and cannot promise replies, new features, fixes or technical support. **The public repository does not accept pull requests.**
+Read the [feedback guide](CONTRIBUTING.md#english) and use [GitHub Issues](https://github.com/g2grey/surge-quota/issues) to report bugs or suggest improvements. The maintainer considers feedback as time permits and cannot promise replies, new features, fixes or technical support. **The public repository does not accept pull requests.**
 
 Use fictional examples. Never post subscription URLs, profiles, ledger files, raw logs or personal screenshots. Report security concerns [privately](SECURITY.md#english).
 

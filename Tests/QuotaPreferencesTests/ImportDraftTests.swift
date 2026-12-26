@@ -36,6 +36,29 @@ final class ImportDraftTests: XCTestCase {
         XCTAssertNil(row.selection)
     }
 
+    func testFixedDaysDoNotRequireMonthlyDayAndUseFinalResetForStaleData() throws {
+        let boundary = try Date("2024-02-29T03:30:00Z", strategy: .iso8601)
+        var row = ImportDraft(source(quota: 100, used: 4), at: boundary.addingTimeInterval(-1))
+        row.draft.plan.timeZone = "Asia/Shanghai"
+        row.draft.plan.hour = 11
+        row.draft.plan.minute = 30
+        row.draft.plan.fixedReset = FixedReset(days: 30, year: 2024, month: 3, day: 30)
+        XCTAssertFalse(row.staleReading(at: boundary.addingTimeInterval(-1)))
+        XCTAssertTrue(row.staleReading(at: boundary))
+        row.draft.reading = ""
+        let plan = try XCTUnwrap(row.selection?.plan)
+        XCTAssertEqual(plan.fixedReset?.days, 30)
+        XCTAssertEqual(plan.timeZone, "Asia/Shanghai")
+        XCTAssertEqual(Cycle(plan: plan, at: boundary).start, boundary)
+        row.draft.plan.fixedReset?.days = 0
+        XCTAssertNotNil(row.draft.validationError)
+        XCTAssertNil(row.selection)
+        row.draft.plan.fixedReset = nil
+        XCTAssertNil(row.selection)
+        row.day = 31
+        XCTAssertNotNil(row.selection)
+    }
+
     func testNameOnlyLinkRequiresExplicitSelectionEvenWhenAllFieldsAreReady() throws {
         for ids: Set<String> in [["a"], ["a", "b"]] {
             var preview = source(count: ids.count, quota: 100, used: 12)

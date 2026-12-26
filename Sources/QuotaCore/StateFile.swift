@@ -2,13 +2,31 @@ import Darwin
 import Foundation
 
 public struct AppState: Codable, Sendable {
-    public var version = 1
+    // A fixed interval can temporarily have exactly the same bounds as a
+    // calendar month. Older clients must refuse it rather than guess next month.
+    public var version: Int { ledger.plans.contains { $0.fixedReset != nil } ? 2 : 1 }
     public var ledger = Ledger()
     public var options = Options()
     public init() {}
 
+    private enum CodingKeys: String, CodingKey { case version, ledger, options }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        ledger = try fields.decode(Ledger.self, forKey: .ledger)
+        options = try fields.decode(Options.self, forKey: .options)
+        guard try fields.decode(Int.self, forKey: .version) == version else { throw StorageError.invalid }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(version, forKey: .version)
+        try fields.encode(ledger, forKey: .ledger)
+        try fields.encode(options, forKey: .options)
+    }
+
     public func validate() throws {
-        guard version == 1, (1...100).contains(options.reminders.lowPercent),
+        guard (1...100).contains(options.reminders.lowPercent),
               (1...100).contains(options.reminders.fastPercent) else { throw StorageError.invalid }
         try ledger.validate()
     }

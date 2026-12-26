@@ -74,11 +74,42 @@ public struct Account: Codable, Sendable {
     public fileprivate(set) var calibrated = false
     public fileprivate(set) var uncertain = false
     public fileprivate(set) var reason: UncertaintyReason?
+    public fileprivate(set) var issueAt: Date?
+    public fileprivate(set) var lastCalibratedAt: Date?
     fileprivate var baseline: Readings = [:]
     fileprivate var sent = Set<Notice.Kind>()
 
     fileprivate init(cycle: Cycle) {
         self.cycle = cycle
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        cycle = try fields.decode(Cycle.self, forKey: .cycle)
+        used = try fields.decode(Int64.self, forKey: .used)
+        sampledAt = try fields.decodeIfPresent(Date.self, forKey: .sampledAt)
+        calibrated = try fields.decode(Bool.self, forKey: .calibrated)
+        uncertain = try fields.decode(Bool.self, forKey: .uncertain)
+        reason = try fields.decodeIfPresent(UncertaintyReason.self, forKey: .reason)
+        baseline = try fields.decode(Readings.self, forKey: .baseline)
+        sent = try fields.decode(Set<Notice.Kind>.self, forKey: .sent)
+        // These two annotations are optional. Never infer one from the latest sample.
+        lastCalibratedAt = try? fields.decode(Date.self, forKey: .lastCalibratedAt)
+        issueAt = try? fields.decode(Date.self, forKey: .issueAt)
+        if !validCalibrationTime { lastCalibratedAt = nil }
+        if !validIssueTime { issueAt = nil }
+    }
+
+    fileprivate var validCalibrationTime: Bool {
+        guard let lastCalibratedAt else { return true }
+        guard calibrated, let sampledAt else { return false }
+        return cycle.start <= lastCalibratedAt && lastCalibratedAt <= sampledAt
+    }
+
+    fileprivate var validIssueTime: Bool {
+        guard let issueAt else { return true }
+        guard uncertain, reason == .counterGap || reason == .missedReset, let sampledAt else { return false }
+        return (lastCalibratedAt ?? cycle.start) <= issueAt && issueAt <= sampledAt
     }
 
     fileprivate mutating func advance(
@@ -125,6 +156,10 @@ public struct Account: Codable, Sendable {
             uncertain = true
             reason = .counterGap
         }
+        if uncertain, previous.cycle != cycle || !previous.uncertain ||
+            (previous.reason != nil && previous.reason != reason) {
+            issueAt = date
+        }
         guard reminders.enabled, calibrated, !uncertain, previous.cycle == cycle,
               used > previous.used, let previousDate = previous.sampledAt else { return nil }
         let entered = triggers(plan.quota, date, reminders)
@@ -138,20 +173,42 @@ public struct Account: Codable, Sendable {
     private func triggers(_ quota: Int64, _ date: Date, _ rules: Reminders) -> Set<Notice.Kind> {
         var result = Set<Notice.Kind>()
         if rules.empty, used == quota { result.insert(.empty) }
-        // Compare fractions by cross multiplication. Even 60% - 50% can
-        // round below a 10-point threshold in binary floating point.
         let left = Decimal(quota - used)
         let total = Decimal(quota)
         if rules.low, left * 100 <= total * Decimal(rules.lowPercent) { result.insert(.low) }
-        if rules.fast {
-            let duration = Decimal(cycle.end.timeIntervalSince(cycle.start))
-            let secondsLeft = Decimal(cycle.end.timeIntervalSince(date))
-            let difference = secondsLeft * total - duration * left
-            if difference * 100 >= Decimal(rules.fastPercent) * total * duration {
-                result.insert(.fast)
-            }
-        }
+        if rules.fast, pace(quota: quota, at: date, threshold: rules.fastPercent) == .fast { result.insert(.fast) }
         return result
+    }
+
+    /// Compare fractions by cross multiplication. Even 60% - 50% can round
+    /// below a 10-point threshold in binary floating point.
+    func pace(quota: Int64, at date: Date, threshold: Int) -> Pace {
+        let duration = Decimal(cycle.end.timeIntervalSince(cycle.start))
+        let secondsLeft = Decimal(cycle.end.timeIntervalSince(date))
+        let difference = secondsLeft * Decimal(quota) - duration * Decimal(quota - used)
+        let limit = Decimal(threshold) * Decimal(quota) * duration
+        if 100 * difference >= limit { return .fast }
+        guard 200 * difference >= limit,
+              QuotaText.percent(cycle.remaining(at: date)) != QuotaText.percent(Double(quota - used) / Double(quota))
+        else { return .normal }
+        return .mild
+    }
+}
+
+public struct CalibrationFeedback: Sendable, Equatable {
+    public let planID: UUID
+    public let message: String
+
+    fileprivate init(plan: Plan, used: Int64, settled: Account?) {
+        planID = plan.id
+        let title = tr("已校准", "Calibrated")
+        guard let settled else {
+            message = title
+            return
+        }
+        let delta = used - settled.used
+        let label = settled.uncertain ? tr("较本机估算 ", "vs. local estimate ") : tr("修正 ", "Adjusted ")
+        message = title + " · " + (delta == 0 ? "" : label) + Amount.difference(delta, in: plan.unit)
     }
 }
 
@@ -196,6 +253,14 @@ public struct Ledger: Codable, Sendable {
         _ plan: Plan, used: Int64?, sample: Sample?, now: Date, reminders: Reminders = Reminders(),
         boundary: Date? = nil, allowTruncation: Bool = false
     ) throws -> [Notice] {
+        try saveWithFeedback(plan, used: used, sample: sample, now: now, reminders: reminders,
+                             boundary: boundary, allowTruncation: allowTruncation).notices
+    }
+
+    mutating func saveWithFeedback(
+        _ plan: Plan, used: Int64?, sample: Sample?, now: Date, reminders: Reminders,
+        boundary: Date?, allowTruncation: Bool
+    ) throws -> (notices: [Notice], calibration: CalibrationFeedback?) {
         let reference = sample?.date ?? now
         let cycle = Cycle(plan: plan, at: reference)
         guard plan.quota > 0, !plan.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -227,11 +292,18 @@ public struct Ledger: Codable, Sendable {
             account = Account(cycle: cycle)
         }
         guard account.used <= plan.quota || allowTruncation else { throw LedgerError.truncation }
+        var feedback: CalibrationFeedback?
         if let used {
+            // Compare against the old rules settled at this very sample. A
+            // rollover during settlement cannot establish a prior reference.
+            let comparable = accounts[plan.id]?.cycle == cycle && account.calibrated && account.cycle == cycle
+            feedback = CalibrationFeedback(plan: plan, used: used, settled: comparable ? account : nil)
             account.used = used
             account.calibrated = true
             account.uncertain = false
             account.reason = nil
+            account.issueAt = nil
+            account.lastCalibratedAt = sample?.date
         } else {
             account.used = min(plan.quota, account.used)
         }
@@ -246,7 +318,7 @@ public struct Ledger: Codable, Sendable {
         }
         try draft.validate()
         self = draft
-        return notices
+        return (notices, feedback)
     }
 
     public mutating func remove(_ id: UUID) {
@@ -261,9 +333,11 @@ public struct Ledger: Codable, Sendable {
         var keys = Set<String>()
         for plan in plans {
             guard plan.quota > 0, !plan.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  plan.appearance?.valid != false,
                   let account = accounts[plan.id], (0...plan.quota).contains(account.used),
                   account.calibrated ? account.sampledAt != nil : account.used == 0,
                   (account.uncertain || account.reason == nil), account.reason != .conflict,
+                  account.validIssueTime, account.validCalibrationTime,
                   account.cycle.start < account.cycle.end,
                   Cycle(plan: plan, at: account.cycle.start) == account.cycle else {
                 throw LedgerError.invalidState

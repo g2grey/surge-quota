@@ -2,6 +2,22 @@
 
 [English](#english)
 
+## 1.3.0（构建 8） · 2026-12-26
+
+[下载正式版](https://github.com/g2grey/surge-quota/releases/tag/v1.3.0) · [安装与自行构建](README.md#安装)
+
+提供 Apple Silicon 应用包 `SurgeQuota-1.3.0-8-arm64.zip` 和 `SurgeQuota-1.3.0-8-arm64.zip.sha256`。应用采用 ad-hoc 临时签名，未经 Apple 公证。
+
+**从 1.1.0 升级前**，请[备份旧应用和完整数据目录](README.md#升级与卸载)。原有套餐、用量和配色会保留。只要有一个套餐使用固定天数，旧版就无法读取账本。
+
+- **重置周期**　每个套餐可选择每月固定日期，或从指定日期起每隔 1～365 个日历日重置。
+- **外观**　可选择主题和菜单栏样式，预览单个套餐的配色，输入或复制 HEX 色值。界面和通知共用消耗偏快阈值，警示色可单独关闭。
+- **日常查看**　拖动套餐排序，点图钉置顶。悬停菜单栏查看余额和倒计时，右键刷新或切换样式。悬停面板流量条查看日均可用量。
+- **设置与校准**　悬停设置项查看说明，点击异常文字查看处理步骤。校准时若有本期旧读数，可查看差额。切换页面或退出时会提醒你确认是否放弃未保存的更改。
+- **订阅隐私**　「粘贴订阅链接」移入「其他方式」。发起请求前可核对主机名并查看隐私提示。
+- **AI 辅助**　可复制中英文配置或用量核对提示词。内置命令行沿用 v1，新增只读的来源和用量摘要，无需开启写入。
+- **版本提醒**　检查 GitHub 正式版的功能默认关闭。开启后可在面板中忽略某一版，应用不会自动下载或安装更新。
+
 ## 1.1.0（构建 5） · 2026-12-26
 
 - 面板新增剩余数值和行内校准。已完整绑定的单个订阅可按需核对用量，确认后才应用。
@@ -25,6 +41,22 @@
 提供 Apple Silicon 应用包 `SurgeQuota-1.0.0-3-arm64.zip` 和 `SurgeQuota-1.0.0-3-arm64.zip.sha256`。应用采用 ad-hoc 临时签名，未经 Apple 公证。计量限本机可归属的代理流量，按 1 倍估算，服务商账单可能有差异。
 
 ## English
+
+### 1.3.0 (build 8) · 2026-12-26
+
+[Download release](https://github.com/g2grey/surge-quota/releases/tag/v1.3.0) · [Installation and source builds](README.en.md#install)
+
+The Apple silicon app is available as `SurgeQuota-1.3.0-8-arm64.zip` with a matching `SurgeQuota-1.3.0-8-arm64.zip.sha256` checksum. It is ad-hoc signed and has not been notarized by Apple.
+
+**Before upgrading from 1.1.0**, [back up the old app and the entire data folder](README.en.md#upgrade-and-uninstall). The upgrade keeps your plans, usage and colors. Earlier versions cannot read the ledger if any plan uses a fixed number of days.
+
+- **Reset cycles** — Choose a day of the month for each plan or reset every 1–365 calendar days from a date you specify.
+- **Appearance** — Choose a theme and menu bar style, preview individual plan colors, and enter or copy HEX values. The display and alerts share a high usage threshold. You can turn off warning colors independently.
+- **Everyday use** — Drag to reorder plans or click the pin to keep a plan visible. Hover over the menu bar for balances and countdowns, right-click to refresh or switch styles, and hover over a bar in the panel for a daily budget.
+- **Settings and usage** — Hover over settings for help. Click a warning for recovery steps. After an adjustment, see the difference if an earlier reading exists for this cycle. The app prompts you about unsaved edits before you leave a page or quit.
+- **Subscription privacy** — Find Paste Subscription Link under More. Check the host and read the privacy notice before sending a request.
+- **AI assistance** — Copy setup and usage prompts in English or Chinese. The built-in CLI v1 now offers read-only summaries of subscription sources and usage. Both work with writes off.
+- **Update checks** — Checks for stable GitHub releases are off by default. If you opt in, you can skip a version in the panel. The app never downloads or installs updates automatically.
 
 ### 1.1.0 (build 5) · 2026-12-26
 

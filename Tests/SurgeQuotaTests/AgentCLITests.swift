@@ -1,11 +1,13 @@
 import Foundation
 import XCTest
 import QuotaCore
+@testable import QuotaSurge
 @testable import SurgeQuota
 
 @MainActor
 final class AgentCLITests: XCTestCase {
     private let status = ["status", "--json"]
+    private let redacted = ["status", "--redacted", "--json"]
     private let token = "temporary-test-token"
     private func directory() -> URL {
         // Keep the test socket within Darwin's sun_path limit.
@@ -55,6 +57,116 @@ final class AgentCLITests: XCTestCase {
                 return XCTFail()
             }
             XCTAssertEqual(try confirmed.used(quota: 1_000_000_000), 0)
+        }
+    }
+
+    func testRedactedStatusAllowlistAndOfflineProjection() async throws {
+        let dir = directory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        XCTAssertThrowsError(try AgentPacket(arguments: redacted, token: token).request())
+        for invalid in [["status", "--json", "--redacted"], ["status", "--redacted"], redacted + ["--verbose"]] {
+            XCTAssertEqual(AgentCLI.run(invalid, directory: dir).error, .invalid)
+        }
+        XCTAssertEqual(AgentCLI.run(redacted, directory: dir).error, .unavailable)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
+        var (state, _) = try fixture()
+        var other = Plan()
+        other.name = "Private"
+        other.prefixes = ["Hidden"]
+        other.quota = 2048
+        other.unit = .gb
+        let now = Date()
+        try state.ledger.save(other, used: nil, sample: Sample(date: now, nodes: [], counters: [:]), now: now)
+        var file: StateFile? = try StateFile(directory: dir)
+        try file?.save(state)
+        XCTAssertEqual(AgentCLI.run(redacted, directory: dir).error, .unavailable)
+        file = nil
+
+        let result = AgentCLI.run(redacted, directory: dir)
+        XCTAssertTrue(result.ok)
+        XCTAssertEqual(result.source, "disk")
+        XCTAssertEqual(result.stale, true)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: result.json()) as? [String:Any])
+        XCTAssertEqual(Set(json.keys), ["version", "ok", "source", "stale", "summaries"])
+        let rows = try XCTUnwrap(json["summaries"] as? [[String:Any]])
+        guard rows.count == 2 else { return XCTFail("Expected both plans") }
+        XCTAssertEqual(Set(rows[0].keys), ["index", "unit", "quotaBytes", "usedBytes", "remainingBytes", "uncertain"])
+        XCTAssertEqual(rows[0]["index"] as? Int, 1)
+        XCTAssertEqual(rows[0]["unit"] as? String, "GiB")
+        XCTAssertEqual(rows[0]["quotaBytes"] as? Int, 1000)
+        XCTAssertEqual(rows[0]["usedBytes"] as? Int, 250)
+        XCTAssertEqual(rows[0]["remainingBytes"] as? Int, 750)
+        XCTAssertEqual(Set(rows[1].keys), ["index", "unit", "quotaBytes", "uncertain"])
+        XCTAssertEqual(rows[1]["index"] as? Int, 2)
+        XCTAssertEqual(rows[1]["unit"] as? String, "GB")
+        XCTAssertEqual(rows[1]["uncertain"] as? Bool, true)
+    }
+
+    func testRedactedZeroUnmatchedAndMissedReset() async throws {
+        var (state, plan) = try fixture()
+        let now = Date()
+        try state.ledger.save(plan, used: 0, sample: Sample(date: now, nodes: [], counters: [:]), now: now)
+        let zero = AgentResponse.redacted(state, now: now, stale: false).summaries?.first
+        XCTAssertEqual(zero?.usedBytes, 0)
+        XCTAssertEqual(zero?.remainingBytes, plan.quota)
+        XCTAssertEqual(zero?.uncertain, false)
+        let unmatched = AgentResponse.redacted(state, now: now, stale: false, unreliable: [plan.id])
+        XCTAssertEqual(unmatched.summaries?.first?.uncertain, true)
+        let end = Cycle(plan: plan, at: now).end
+        let missed = AgentResponse.redacted(state, now: end, stale: false).summaries?.first
+        XCTAssertNil(missed?.usedBytes)
+        XCTAssertNil(missed?.remainingBytes)
+        XCTAssertEqual(missed?.uncertain, true)
+    }
+
+    func testRedactedQueryRejectsFullOrUnexpectedResponses() async throws {
+        let dir = directory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = try StateFile(directory: dir)
+        defer { withExtendedLifetime(file) {} }
+        let (state, plan) = try fixture()
+        let server = try AgentServer(directory: dir) { [token] _ in
+            .status(state, now: Date(), tokens: [plan.id: token], stale: false)
+        }
+        defer { server.stop() }
+        let result = await Task.detached { [redacted] in AgentCLI.run(redacted, directory: dir) }.value
+        XCTAssertEqual(result.error, .unavailable)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: result.json()) as? [String:Any])
+        XCTAssertEqual(Set(json.keys), ["version", "ok", "error"])
+    }
+
+    func testDiscoverOnlyReadsLocalGroupsAndProjectsAnonymousRows() async throws {
+        let dir = directory()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cli = dir.appendingPathComponent("stub")
+        let client = SurgeClient(executable: cli) { _ in XCTFail("Unexpected fetch"); throw SurgeError.offline }
+        let missing = await AgentCLI.discover(client)
+        XCTAssertEqual(missing.error, .unavailable)
+        try """
+        #!/bin/sh
+        case "$*" in
+        'profile section get Proxy Group')
+          echo 'Blue = select, policy-path=https://hidden.invalid/list?token=secret'
+          echo 'Copy = select, policy-path=https://hidden.invalid/list?token=secret'
+          echo 'Mix = select, Blue, Other'
+          echo 'Other = select, policy-path=local.list' ;;
+        '--raw dump policy-group-sub-policies')
+          echo '{"map":{"Blue":[{"name":"First","isGroup":false}],"Copy":[{"name":"Second","isGroup":false}]}}' ;;
+        *) exit 1 ;;
+        esac
+        """.write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+        let result = await AgentCLI.discover(client)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: result.json()) as? [String:Any])
+        XCTAssertEqual(Set(json.keys), ["version", "ok", "sources"])
+        let rows = try XCTUnwrap(json["sources"] as? [[String:Any]])
+        XCTAssertEqual(rows.count, 2)
+        for (offset, row) in rows.enumerated() {
+            XCTAssertEqual(Set(row.keys), ["index", "matchedNodes", "canFetch"])
+            XCTAssertEqual(row["index"] as? Int, offset + 1)
+            XCTAssertEqual(row["matchedNodes"] as? Int, offset == 0 ? 2 : 0)
+            XCTAssertEqual(row["canFetch"] as? Bool, offset == 0)
         }
     }
 
@@ -130,6 +242,8 @@ final class AgentCLITests: XCTestCase {
             switch request {
             case .status:
                 return .status(state, now: Date(), tokens: [plan.id:token], stale: false)
+            case .redacted:
+                return .error(.invalid)
             case .calibrate(let input):
                 return input.token == token && input.id == plan.id ? .saved : .error(.stale)
             }
@@ -208,7 +322,7 @@ final class AgentCLITests: XCTestCase {
         let listener = try AgentSocket.open(dir, listening: true)
         defer { close(listener) }
         let write = ["calibrate", UUID().uuidString, "--used", "0.5", "--unit", "GB"]
-        for command in [status, write] {
+        for command in [status, redacted, write] {
             let client = Task.detached { [token] in
                 AgentCLI.run(command, directory: dir, token: command == write ? token : nil)
             }
@@ -219,6 +333,7 @@ final class AgentCLITests: XCTestCase {
             let response = await client.value
             XCTAssertEqual(response.error, command == write ? .outcomeUnknown : .unavailable)
             XCTAssertNil(response.plans)
+            XCTAssertNil(response.summaries)
         }
     }
 }

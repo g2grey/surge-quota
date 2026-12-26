@@ -4,6 +4,103 @@ import XCTest
 
 @MainActor
 final class JournalTests: XCTestCase {
+    func testCalibrationFeedbackUsesTheSettledReadingAndOnlyTheCommittedEdit() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = try StateFile(directory: dir)
+        let journal = try Journal(file: file)
+        let t = Date(timeIntervalSince1970: 1_705_320_000)
+        var p = Plan()
+        p.name = "Lake"
+        p.nodeIDs = ["n"]
+        p.unit = .gb
+        p.quota = p.unit.bytes
+        func read(_ offset: Double, _ mb: Int64) -> Sample {
+            Sample(date: t.addingTimeInterval(offset), nodes: [Node(id: "n", name: "Lake 1")],
+                   counters: ["k": Counter(nodeID: "n", total: mb * 1_000_000)])
+        }
+        func stamp(_ snapshot: Snapshot) throws -> EditStamp {
+            EditStamp(plan: p, version: try XCTUnwrap(snapshot.editVersions[p.id]), now: t)
+        }
+        let first = try await journal.edit(.save(p, 20_000_000, read(0, 100)), now: t)
+        XCTAssertEqual(first.calibration?.planID, p.id)
+        XCTAssertEqual(first.calibration?.message, tr("已校准", "Calibrated"))
+        let saved = try await journal.edit(.save(p, 35_000_000, read(1, 102)),
+                                           now: t.addingTimeInterval(2), stamp: stamp(first))
+        XCTAssertEqual(saved.calibration?.message, tr("已校准 · 修正 +13 MB", "Calibrated · Adjusted +13 MB"))
+        let held = await journal.current()
+        XCTAssertNil(held.calibration)
+        let same = try await journal.edit(.save(p, 36_000_000, read(3, 103)),
+                                          now: t.addingTimeInterval(4), stamp: stamp(saved))
+        XCTAssertEqual(same.calibration?.message, tr("已校准 · 无差额", "Calibrated · No difference"))
+        let reset = try await journal.edit(.save(p, 0, read(5, 6)), now: t.addingTimeInterval(6), stamp: stamp(same))
+        XCTAssertEqual(reset.calibration?.message,
+                       tr("已校准 · 较本机估算 −36 MB", "Calibrated · vs. local estimate −36 MB"))
+        XCTAssertNil(reset.state.ledger.accounts[p.id]?.issueAt)
+        XCTAssertEqual(reset.state.ledger.accounts[p.id]?.lastCalibratedAt, read(5, 6).date)
+        let stampBeforeChange = try stamp(reset)
+        p.day = 8
+        let changed = try await journal.edit(.save(p, 1, read(7, 7)), now: t.addingTimeInterval(7), stamp: stampBeforeChange)
+        XCTAssertEqual(changed.calibration?.message, tr("已校准", "Calibrated"))
+        let end = Cycle(plan: p, at: t).end
+        let fresh = EditStamp(plan: p, version: try XCTUnwrap(changed.editVersions[p.id]), now: end)
+        let missed = try await journal.edit(.save(p, 9, Sample(date: end, nodes: [], counters: [:])),
+                                            now: end, stamp: fresh)
+        XCTAssertEqual(missed.calibration?.message, tr("已校准", "Calibrated"))
+    }
+
+    func testPinAndOrderPreserveUsageAndDraftButNotAcrossAReset() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = try StateFile(directory: dir)
+        let journal = try Journal(file: file)
+        let now = Date(timeIntervalSince1970: 1_705_320_000)
+        let sample = Sample(date: now, nodes: [], counters: [:])
+        let plans = (1...4).map { i in
+            var p = Plan()
+            p.name = "Lake \(i)"
+            p.quota = 100
+            p.pinned = false
+            return p
+        }
+        for p in plans { _ = try await journal.edit(.save(p, 10, sample), now: now) }
+        let original = await journal.current()
+        let p = plans[3]
+        let stamp = EditStamp(plan: p, version: try XCTUnwrap(original.editVersions[p.id]), now: now)
+        let pinned = try await journal.edit(.setPinned(p.id, true), now: now)
+        XCTAssertEqual(QuotaText.visible(pinned.state.ledger.plans).map(\.id), [p.id])
+        XCTAssertEqual(pinned.state.ledger.accounts[p.id]?.lastCalibratedAt, now)
+        XCTAssertNil(pinned.calibration)
+        let ordered = try await journal.edit(.order(plans.reversed().map(\.id)), now: now)
+        XCTAssertEqual(ordered.editVersions, original.editVersions)
+        let latest = try XCTUnwrap(ordered.state.ledger.plans.first)
+        XCTAssertTrue(stamp.matches(latest, version: try XCTUnwrap(ordered.editVersions[p.id]), now: now))
+        XCTAssertTrue(latest.pinned)
+        let duplicate = dir.appendingPathComponent("duplicate")
+        try FileManager.default.linkItem(at: dir.appendingPathComponent("state.json"), to: duplicate)
+        for edit in [Edit.setPinned(p.id, false), .save(latest, 30, sample)] {
+            do {
+                _ = try await journal.edit(edit, now: now, stamp: stamp)
+                XCTFail("write should fail")
+            } catch StorageError.writeFailed {}
+        }
+        try FileManager.default.removeItem(at: duplicate)
+        let held = await journal.current()
+        XCTAssertNil(held.calibration)
+        XCTAssertEqual(held.revision, ordered.revision)
+        XCTAssertEqual(held.state.ledger.plans.first, latest)
+        XCTAssertEqual(held.state.ledger.accounts[p.id]?.used, 10)
+        let reset = Cycle(plan: p, at: now).end
+        let unpinned = try await journal.edit(.setPinned(p.id, false), now: reset)
+        XCTAssertEqual(unpinned.editVersions, original.editVersions)
+        XCTAssertFalse(stamp.matches(p, version: try XCTUnwrap(unpinned.editVersions[p.id]), now: reset))
+        XCTAssertEqual(QuotaText.visible(unpinned.state.ledger.plans), Array(plans.reversed().prefix(3)))
+        do {
+            _ = try await journal.edit(.setPinned(UUID(), true), now: reset)
+            XCTFail("unknown ID accepted")
+        } catch LedgerError.staleEdit {}
+    }
+
     func testRequestStartedBeforeCalibrationCannotCommitAfterIt() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }

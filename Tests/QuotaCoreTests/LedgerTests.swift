@@ -29,6 +29,114 @@ final class LedgerTests: XCTestCase {
         return Sample(date: now.addingTimeInterval(seconds), nodes: nodes, counters: Dictionary(uniqueKeysWithValues: counters))
     }
 
+    func testIssueAndCalibrationTimesTrackTransitionsOnly() throws {
+        var state = AppState()
+        var p = makePlan()
+        let initial = sample(0, ["in": 100])
+        try state.ledger.save(p, used: 990, sample: initial, now: now.addingTimeInterval(1))
+        let firstGap = sample(2, ["in": 90])
+        try state.ledger.ingest(firstGap)
+        let again = sample(4, ["in": 2])
+        try state.ledger.ingest(again)
+        p.name = "Renamed"
+        try state.ledger.save(p, used: nil, sample: nil, now: again.date)
+        let meter = Meter(plan: p, state: state, now: again.date)
+        XCTAssertEqual(meter.issueAt, firstGap.date)
+        XCTAssertEqual(meter.lastCalibratedAt, initial.date)
+        XCTAssertNil(meter.budget)
+        XCTAssertEqual(meter.pace, .normal)
+        XCTAssertNil(Meter(plan: p, state: state, now: again.date, conflict: true).issueAt)
+        XCTAssertNil(Meter(plan: p, state: state, now: meter.end).issueAt)
+        let missed = Sample(date: meter.end.addingTimeInterval(33), nodes: [], counters: [:])
+        try state.ledger.ingest(missed)
+        let after = Meter(plan: p, state: state, now: missed.date)
+        XCTAssertEqual(after.reason, .missedReset)
+        XCTAssertEqual(after.issueAt, missed.date)
+        XCTAssertNil(after.lastCalibratedAt)
+        XCTAssertNil(after.budget)
+        let fixed = Sample(date: missed.date.addingTimeInterval(10), nodes: [], counters: [:])
+        try state.ledger.save(p, used: 0, sample: fixed, now: fixed.date)
+        XCTAssertNil(state.ledger.accounts[p.id]?.issueAt)
+        XCTAssertEqual(state.ledger.accounts[p.id]?.lastCalibratedAt, fixed.date)
+        try state.ledger.ingest(Sample(date: after.end, nodes: [], counters: [:]), boundary: after.end)
+        XCTAssertNil(state.ledger.accounts[p.id]?.lastCalibratedAt)
+        XCTAssertEqual(state.ledger.accounts[p.id]?.calibrated, true)
+        state.ledger.remove(p.id)
+        XCTAssertNil(state.ledger.accounts[p.id])
+    }
+
+    func testLegacyOrInvalidTimestampsAreUnknownAndDoNotWeakenCoreValidation() throws {
+        let p = makePlan()
+        var ledger = Ledger()
+        try ledger.save(p, used: 8, sample: sample(0, ["in": 100]), now: now)
+        try ledger.ingest(sample(1, ["in": 1]))
+        let data = try JSONEncoder().encode(XCTUnwrap(ledger.accounts[p.id]))
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        func read() throws -> Account {
+            try JSONDecoder().decode(Account.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        XCTAssertEqual(try read().issueAt, now.addingTimeInterval(1))
+        XCTAssertEqual(try read().lastCalibratedAt, now)
+        for bad in ["invalid", 0, now.addingTimeInterval(2).timeIntervalSinceReferenceDate] as [Any] {
+            fields["issueAt"] = bad
+            fields["lastCalibratedAt"] = bad
+            XCTAssertNil(try read().issueAt)
+            XCTAssertNil(try read().lastCalibratedAt)
+        }
+        fields["issueAt"] = nil
+        fields["lastCalibratedAt"] = nil
+        let account = try read()
+        XCTAssertTrue(account.uncertain)
+        XCTAssertNil(account.issueAt)
+        let legacy = try JSONEncoder().encode([p.id: account])
+        let plans = try JSONEncoder().encode([p])
+        let object = ["plans": try JSONSerialization.jsonObject(with: plans),
+                      "accounts": try JSONSerialization.jsonObject(with: legacy)]
+        var restored = try JSONDecoder().decode(Ledger.self, from: JSONSerialization.data(withJSONObject: object))
+        try restored.validate()
+        try restored.ingest(sample(2, ["in": 0]))
+        try restored.ingest(sample(3, ["in": 4]))
+        XCTAssertNil(restored.accounts[p.id]?.issueAt)
+        XCTAssertNil(restored.accounts[p.id]?.lastCalibratedAt)
+        XCTAssertEqual(restored.accounts[p.id]?.used, 12)
+        fields["used"] = "invalid"
+        XCTAssertThrowsError(try read())
+    }
+
+    func testImportSetsCalibrationTimeOnlyForExplicitReading() throws {
+        var a = makePlan()
+        a.prefixes = []
+        a.groupIDs = ["a"]
+        var b = makePlan("South")
+        b.prefixes = []
+        b.nodeIDs = ["s"]
+        var ledger = Ledger()
+        _ = try ledger.addPlans([ImportSelection(plan: a, used: 0),
+                                 ImportSelection(plan: b, used: nil, confirmedNameMatch: true)],
+                                sample: sample(0, [:]), now: now.addingTimeInterval(1), reminders: Reminders())
+        XCTAssertEqual(ledger.accounts[a.id]?.lastCalibratedAt, now)
+        XCTAssertNil(ledger.accounts[b.id]?.lastCalibratedAt)
+        a.day = 11
+        try ledger.save(a, used: nil, sample: nil, now: now)
+        XCTAssertNil(ledger.accounts[a.id]?.lastCalibratedAt)
+    }
+
+    func testMildNeverNotifiesAndExhaustionStillCountsForTheFastOnlyRule() throws {
+        let plan = makePlan(cap: 10_000)
+        let cycle = Cycle(plan: plan, at: now)
+        var rules = Reminders()
+        rules.enabled = true
+        rules.low = false
+        rules.empty = false
+        var ledger = Ledger()
+        let at = cycle.start.addingTimeInterval(cycle.end.timeIntervalSince(cycle.start) * 0.4)
+        let offset = at.timeIntervalSince(now)
+        try ledger.save(plan, used: 4_000, sample: sample(offset - 1, ["in": 0]), now: at)
+        XCTAssertEqual(try ledger.ingest(sample(offset, ["in": 500]), reminders: rules), [])
+        XCTAssertEqual(try ledger.ingest(sample(offset + 1, ["in": 6_000]), reminders: rules),
+                       [Notice(planID: plan.id, kind: .fast)])
+    }
+
     func testOwnershipDeduplicationConflictsAndExplicitSelection() throws {
         var a = makePlan()
         a.groupIDs = ["mix", "a"]

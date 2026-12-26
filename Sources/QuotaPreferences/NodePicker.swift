@@ -59,6 +59,7 @@ struct NodePicker: View {
                 TextField(tr("可选，多个前缀用逗号分隔", "Optional, separate with commas"), text: $draft.prefixes)
                     .textFieldStyle(.roundedBorder)
                     .autocorrectionDisabled()
+                    .help(tr("按节点名称开头匹配。完整节点请在下方手动选择。", "Match names starting with these prefixes. Select exact proxies below."))
             }
             HStack {
                 Picker(tr("选择范围", "Selection"), selection: $showNodes) {
@@ -67,10 +68,13 @@ struct NodePicker: View {
                 }
                 .pickerStyle(.segmented).labelsHidden().frame(width: 190)
                 .onChange(of: showNodes) { _, _ in search = ""; selectedOnly = false }
+                .help(tr("组会跟随成员变化。手动选择的节点优先。", "Groups track membership changes. Manual selections take priority."))
                 TextField(tr("搜索", "Search"), text: $search)
+                    .help(tr("只筛选当前列表，不改变归属。", "Filter this list without changing any assignments."))
                     .textFieldStyle(.roundedBorder)
                     .autocorrectionDisabled()
                 Toggle(tr("仅已选", "Selected only"), isOn: $selectedOnly).toggleStyle(.checkbox)
+                    .help(tr("隐藏未选的组或节点，保留全部选择。", "Hide unselected entries without changing any assignments."))
             }
             List {
                 ForEach(rows) { item in
@@ -103,6 +107,7 @@ struct NodePicker: View {
                         if showNodes { draft.plan.nodeIDs.subtract(absent) }
                         else { draft.plan.groupIDs.subtract(absent) }
                     }
+                    .help(tr("移除当前列表中找不到的归属规则，保存后生效。", "Drop unavailable assignments when you save this plan."))
                 }
             }
             HStack(spacing: 20) {

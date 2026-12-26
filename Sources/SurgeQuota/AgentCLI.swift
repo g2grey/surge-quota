@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import QuotaCore
+import QuotaSurge
 
 enum AgentFailure: String, Error, Codable {
     case invalid, unavailable, busy, writeDisabled, stale, failed, notFound, confirmZero, outcomeUnknown
@@ -8,6 +9,7 @@ enum AgentFailure: String, Error, Codable {
 
 enum AgentRequest: Sendable {
     case status
+    case redacted
     case calibrate(AgentCalibration)
 }
 
@@ -35,6 +37,7 @@ struct AgentPacket: Codable, Sendable {
     func request() throws -> AgentRequest {
         guard version == 1 else { throw AgentFailure.invalid }
         if arguments == ["status", "--json"], token == nil { return .status }
+        if arguments == ["status", "--redacted", "--json"], token == nil { return .redacted }
         let a = arguments
         guard a.count == 6 || (a.count == 7 && a[6] == "--confirm-zero"),
               a[0] == "calibrate", let id = UUID(uuidString: a[1]),
@@ -49,6 +52,23 @@ struct AgentPacket: Codable, Sendable {
 
 /// Only expose this projection. Neither the ledger nor underlying CLI errors cross the socket.
 struct AgentResponse: Codable, Sendable {
+    // Distinct allowlists. New fields in a full Reading or an ImportCandidate
+    // must never implicitly become part of either shareable summary.
+    struct Summary: Codable, Sendable {
+        let index: Int
+        let unit: VolumeUnit
+        let quotaBytes: Int64
+        let usedBytes: Int64?
+        let remainingBytes: Int64?
+        let uncertain: Bool
+    }
+
+    struct Source: Codable, Sendable {
+        let index: Int
+        let matchedNodes: Int
+        let canFetch: Bool
+    }
+
     struct Reading: Codable, Sendable {
         let id: UUID
         let name: String
@@ -69,6 +89,8 @@ struct AgentResponse: Codable, Sendable {
     var source: String?
     var stale: Bool?
     var plans: [Reading]?
+    var summaries: [Summary]?
+    var sources: [Source]?
 
     static let saved = Self(ok: true)
     static func error(_ code: AgentFailure) -> Self { Self(ok: false, error: code) }
@@ -87,6 +109,18 @@ struct AgentResponse: Codable, Sendable {
         return Self(ok: true, source: disk ? "disk" : "live", stale: disk || stale, plans: plans)
     }
 
+    static func redacted(
+        _ state: AppState, now: Date, stale: Bool, unreliable: Set<UUID> = [], disk: Bool = false
+    ) -> Self {
+        let rows = state.ledger.plans.enumerated().map { offset, plan in
+            let meter = Meter(plan: plan, state: state, now: now)
+            return Summary(index: offset + 1, unit: plan.unit, quotaBytes: plan.quota,
+                           usedBytes: meter.used, remainingBytes: meter.used.map { plan.quota - $0 },
+                           uncertain: meter.used == nil || meter.uncertain || unreliable.contains(plan.id))
+        }
+        return Self(ok: true, source: disk ? "disk" : "live", stale: disk || stale, summaries: rows)
+    }
+
     func json() throws -> Data {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -101,11 +135,31 @@ enum AgentCLI {
     }
 
     static func main(_ arguments: [String]) -> Never {
+        // Discovery needs only the local Surge process, even before first launch.
+        // No access to the ledger, the socket or the GUI's import session.
+        if arguments == ["discover", "--json"] {
+            Task { emit(await discover(SurgeClient())) }
+            dispatchMain()
+        }
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
             .first?.appendingPathComponent("Surge Quota", isDirectory: true)
         let result = directory.map {
             run(arguments, directory: $0, token: arguments.first == "calibrate" ? readToken() : nil)
         } ?? .error(.unavailable)
+        emit(result)
+    }
+
+    static func discover(_ client: SurgeClient) async -> AgentResponse {
+        do {
+            let candidates = try await client.discover().rows
+            let sources = candidates.enumerated().map { offset, row in
+                AgentResponse.Source(index: offset + 1, matchedNodes: row.matched, canFetch: row.canFetch)
+            }
+            return AgentResponse(ok: true, sources: sources)
+        } catch { return .error(.unavailable) }
+    }
+
+    private static func emit(_ result: AgentResponse) -> Never {
         guard let data = try? result.json() else { exit(1) }
         print(String(decoding: data, as: UTF8.self))
         exit(result.ok ? 0 : 1)
@@ -135,8 +189,11 @@ enum AgentCLI {
         let fd: Int32
         do { fd = try AgentSocket.connect(directory) }
         catch {
-            guard case .status = request, let state = try? StateFile.readOnly(directory: directory)
-            else { return .error(.unavailable) }
+            if case .calibrate = request { return .error(.unavailable) }
+            guard let state = try? StateFile.readOnly(directory: directory) else { return .error(.unavailable) }
+            if case .redacted = request {
+                return .redacted(state, now: Date(), stale: true, disk: true)
+            }
             return .status(state, now: Date(), tokens: [:], stale: true, disk: true)
         }
         defer { close(fd) }
@@ -148,6 +205,14 @@ enum AgentCLI {
             decoder.dateDecodingStrategy = .iso8601
             let response = try decoder.decode(AgentResponse.self, from: data)
             guard response.version == 1 else { throw AgentFailure.invalid }
+            if case .redacted = request {
+                // Never print a full status, arbitrary source string or mixed
+                // payload from a mismatched or older listener.
+                guard response.ok, response.source == "live", let stale = response.stale,
+                      let rows = response.summaries, response.plans == nil, response.sources == nil
+                else { return .error(response.error ?? .unavailable) }
+                return AgentResponse(ok: true, source: "live", stale: stale, summaries: rows)
+            }
             return response
         } catch {
             // A disconnected client cannot infer whether the owner committed a write.

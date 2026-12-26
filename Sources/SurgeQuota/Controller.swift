@@ -33,9 +33,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
     private var rate = RefreshRate()
     private var lastRun = Date.distantPast
     private var failures = 0
-    private var editing = false
-    private var closing = false
-    private var suspended = false
+    @Published private var editing = false
+    @Published private var closing = false
+    @Published private var suspended = false
     private var unresolved = 0
     private var resets = ResetSchedule()
     @Published private(set) var state = AppState()
@@ -45,7 +45,30 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
     @Published private(set) var degraded = false
     @Published private(set) var refreshing = false
     @Published private(set) var displayDate = Date()
-    private var item: NSStatusItem?
+    private(set) var item: NSStatusItem?
+    private var checker: UpdateChecker?
+    private var updateGeneration = 0
+    private var hintTask: Task<Void, Never>?
+    private var feedbackTask: Task<Void, Never>?
+    private var nextPanelError: String?
+    private var panelSession = UUID()
+    @Published private(set) var panelError: String?
+    @Published private(set) var panelVersion: String?
+    @Published private(set) var panelFeedback: CalibrationFeedback?
+    private var unmatched = Set<UUID>()
+    var missing: Set<UUID> { problem == nil && lastSuccess != nil ? unmatched : [] }
+
+    enum Pending { case settings(UUID?, Bool, Bool, Bool), quit }
+    @Published private(set) var pending: Pending?
+
+    var access: MenuAccess {
+        let bridge = preferences.bridge
+        return MenuAccess(editor: preferences.isEditing, dirty: bridge.dirty, busy: bridge.busy,
+                          confirming: bridge.confirming || pending != nil, quick: preferences.quick != nil,
+                          quickDirty: preferences.quickDirty, quickSaving: preferences.quickSaving,
+                          saving: editing, closing: closing, suspended: suspended,
+                          sampling: refreshing, empty: state.ledger.plans.isEmpty)
+    }
     private var strip: StatusStrip?
     private lazy var popover = NSPopover()
     private var window: NSWindow?
@@ -55,13 +78,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         super.init()
     }
 
-    func attach(file: StateFile, directory: URL) async throws {
+    func attach(file: StateFile, directory: URL, updates: UpdateChecker? = nil) async throws {
         let journal = try await Task.detached { try Journal(file: file) }.value
         self.journal = journal
         self.directory = directory
         configurePreferences()
         configureProvider()
         apply(await journal.current())
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.2.0"
+        configureUpdates(updates ?? UpdateChecker(directory: directory, currentVersion: version))
         startAgent()
     }
 
@@ -76,6 +101,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
 
     func stopServices() {
         closing = true
+        checker?.suspend()
         agentServer?.stop()
         tickets = CalibrationTickets()
         provider = nil
@@ -154,12 +180,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let journal else { return .terminateNow }
-        if closing || editing { NSSound.beep(); return .terminateCancel }
+        guard sender.modalWindow == nil, access.quit != .blocked else { NSSound.beep(); return .terminateCancel }
+        if access.quickDirty {
+            pending = .quit
+            return .terminateCancel
+        }
+        if access.dirty && !confirmDiscard() { return .terminateCancel }
         stopServices()
         let importing = preferences.cancelImport?()
         let checking = preferences.cancelProvider?()
         Task {
             await checking?.value
+            await checker?.finishPendingChanges()
             await importing?.value
             await watcher?.value
             await request?.value
@@ -172,7 +204,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
                 alert.addButton(withTitle: tr("取消", "Cancel"))
                 alert.addButton(withTitle: tr("退出", "Quit"))
                 let quit = alert.runModal() == .alertSecondButtonReturn
-                if !quit { closing = false; startAgent(); refresh(); startWatcher() }
+                if !quit {
+                    closing = false
+                    if !suspended { checker?.resume() }
+                    startAgent()
+                    refresh()
+                    startWatcher()
+                }
                 sender.reply(toApplicationShouldTerminate: quit)
             }
         }
@@ -181,6 +219,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
 
     @objc private func willSleep() {
         suspended = true
+        checker?.suspend()
         tickets = CalibrationTickets()
         _ = preferences.cancelProvider?()
         provider = nil
@@ -191,6 +230,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
 
     @objc private func woke() {
         suspended = false
+        if !closing { checker?.resume() }
         resets.woke(at: Date())
         redraw()
         rate = RefreshRate()
@@ -212,6 +252,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         let appItem = NSMenuItem()
         let editItem = NSMenuItem()
         appItem.submenu = NSMenu(title: "Surge Quota")
+        if let app = appItem.submenu { installCommands(in: app) }
         editItem.submenu = edit
         menu.addItem(appItem)
         menu.addItem(editItem)
@@ -223,9 +264,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
             button.addSubview(strip)
             button.target = self
             button.action = #selector(togglePanel)
+            button.sendAction(on: [.leftMouseDown, .rightMouseDown])
             self.strip = strip
         }
         popover.behavior = .transient
+        popover.animates = false
+        popover.delegate = self
         popover.contentViewController = NSHostingController(rootView: Panel(controller: self))
         NotificationCenter.default.addObserver(
             self, selector: #selector(panelClosed), name: NSPopover.didCloseNotification, object: popover)
@@ -234,56 +278,155 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
     private func redraw() {
         displayDate = Date()
         var currentUsage = [UUID: Int64]()
+        var calibrated = [UUID: Date]()
+        var issues = [UUID: Date]()
         for plan in state.ledger.plans {
-            currentUsage[plan.id] = Meter(plan: plan, state: state, now: displayDate).used
+            let meter = Meter(plan: plan, state: state, now: displayDate)
+            currentUsage[plan.id] = meter.used
+            calibrated[plan.id] = meter.lastCalibratedAt
+            issues[plan.id] = meter.issueAt
         }
+        let bridge = preferences.bridge
+        if bridge.calibratedAt != calibrated { bridge.calibratedAt = calibrated }
+        if bridge.issueAt != issues { bridge.issueAt = issues }
         if preferences.usage != currentUsage { preferences.usage = currentUsage }
         let plans = QuotaText.visible(state.ledger.plans)
         let items = plans.map { Meter(plan: $0, state: state, now: displayDate, conflict: conflicts.contains($0.id)) }
         if let strip, let button = item?.button {
             let width = strip.update(items, style: state.options.style, paused: problem != nil,
-                                     warning: warning != nil || degraded)
+                                     warning: warning != nil || degraded,
+                                     warningColors: state.options.warningColors && lastSuccess != nil, missing: missing,
+                                     options: state.options)
             item?.length = width
             strip.frame = NSRect(x: 0, y: 0, width: width, height: NSStatusBar.system.thickness)
-            let readings = items.map { "\($0.plan.name) \(QuotaText.percent($0.ratio))" }
-            let hint = (["Surge Quota"] + readings + [problem, warning].compactMap { $0 }).joined(separator: " · ")
+            var readings = items.map { $0.plan.name + "  " + MeterPresentation.hint($0, missing: missing.contains($0.id)) }
+            if readings.isEmpty { readings.append("Surge Quota") }
+            if let problem {
+                readings.append(problem)
+                if let last = lastSuccess ?? items.compactMap(\.sampled).max() {
+                    readings.append(tr("最近采样 ", "Last sample ") + last.formatted())
+                }
+            } else if degraded {
+                readings.append(tr("实时监听暂停，定时采样仍在运行", "Live stream paused · periodic updates active"))
+            } else if let warning, missing.isEmpty && conflicts.isEmpty { readings.append(warning) }
+            let hint = readings.joined(separator: "\n")
             button.toolTip = hint
             button.setAccessibilityLabel(hint)
         }
+        let connection: String
         if state.ledger.plans.isEmpty {
-            preferences.connection = problem ?? (preferences.nodes.isEmpty
+            connection = problem ?? (preferences.nodes.isEmpty
                 ? tr("添加套餐后开始监测", "Monitoring starts after adding a plan")
                 : tr("已读取本机节点", "Local proxies loaded"))
         } else {
-            preferences.connection = problem ?? warning ?? (degraded
+            connection = problem ?? warning ?? (degraded
                 ? tr("实时监听暂停，低频采样中", "Live stream paused · periodic updates")
                 : lastSuccess == nil ? tr("正在连接…", "Connecting…") : tr("已连接本机 Surge", "Connected to Surge"))
         }
+        if preferences.connection != connection { preferences.connection = connection }
     }
 
     @objc private func togglePanel() {
+        guard let button = item?.button, !closing else { return }
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseDown || event?.modifierFlags.contains(.control) == true {
+            guard access.canShowMenu else { return }
+            if popover.isShown { popover.performClose(nil) }
+            contextMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.maxY), in: button)
+            return
+        }
         if popover.isShown { popover.performClose(nil); return }
-        guard let button = item?.button else { return }
+        showPanel(button)
+    }
+
+    private func showPanel(_ button: NSStatusBarButton) {
+        preparePanel()
         redraw()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
         refresh()
     }
 
+    func preparePanel() {
+        // Snapshot before firing a due check. Never shift controls under the pointer.
+        panelVersion = checker?.available
+        panelError = nextPanelError
+        nextPanelError = nil
+        checker?.checkIfDue()
+    }
+
     @objc private func panelClosed() {
+        // A system dismissal can bypass popoverShouldClose. In that case keep
+        // the draft alive until AppKit has finished delivering the secondary click.
+        if (access.quickDirty || access.quickSaving), secondaryClickOnStatusItem {
+            Task { [weak self] in
+                guard let self, let button = item?.button, !popover.isShown, !closing else { return }
+                showPanel(button)
+            }
+            return
+        }
+        panelSession = UUID()
+        pending = nil
+        panelFeedback = nil
         preferences.closeQuick()
         schedule()
     }
 
-    func showSettings(editID: UUID? = nil, add: Bool = false) {
-        popover.performClose(nil)
+    func changeStyle(_ style: QuotaCore.MenuStyle) async {
+        guard access.styleAllowed, state.options.style != style else { return }
+        do {
+            try await perform {
+                var options = state.options
+                options.style = style
+                return .options(options)
+            }
+            nextPanelError = nil
+        } catch {
+            nextPanelError = tr("显示样式未能保存，已保留原样。", "Couldn't save the display style. Previous style kept.")
+        }
+    }
+
+    func beginQuick(_ plan: Plan) {
+        guard access.canNavigate, !access.keepEditor, !editing, preferences.quick == nil else { return }
+        panelSession = UUID()
+        panelFeedback = nil
+        preferences.beginQuick(plan)
+    }
+
+    func showMatching() {
+        let ids = missing.union(conflicts)
+        showSettings(editID: ids.count == 1 ? ids.first : nil, matching: true, list: true)
+    }
+
+    func resolvePending(discard: Bool) {
+        guard let target = pending else { return }
+        pending = nil
+        guard discard, !preferences.quickSaving else { return }
+        preferences.closeQuick()
+        switch target {
+        case .quit: NSApp.terminate(nil)
+        case let .settings(id, add, matching, list):
+            showSettings(editID: id, add: add, matching: matching, list: list)
+        }
+    }
+
+    func showSettings(editID: UUID? = nil, add: Bool = false, matching: Bool = false, list: Bool = false) {
+        guard access.canNavigate, pending == nil else { return }
+        if preferences.quickDirty {
+            pending = .settings(editID, add, matching, list)
+            return
+        }
+        preferences.closeQuick()
+        if popover.isShown { popover.performClose(nil) }
         updateSystemStatus()
-        if let window, window.isVisible, preferences.isEditing || (editID == nil && !add) {
+        if let window, window.contentViewController != nil,
+           access.keepEditor || (editID == nil && !add && !list) {
+            if access.keepEditor { showBusyHint() }
             NSApp.activate()
             window.makeKeyAndOrderFront(nil)
             return
         }
-        let host = NSHostingController(rootView: PreferencesView(model: preferences, editID: editID, add: add))
+        let host = NSHostingController(rootView: PreferencesView(model: preferences, editID: editID, add: add, matching: matching))
         host.sizingOptions = [.minSize]
         let target = window ?? NSWindow(contentRect: .init(x: 0, y: 0, width: 720, height: 600),
                                         styleMask: [.titled, .closable, .resizable, .miniaturizable],
@@ -301,7 +444,38 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         target.makeKeyAndOrderFront(nil)
     }
 
+    private func showBusyHint() {
+        hintTask?.cancel()
+        preferences.bridge.hint = tr("请先完成当前操作", "Finish the current operation first")
+        hintTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            self?.preferences.bridge.hint = nil
+        }
+    }
+
+    private func confirmDiscard() -> Bool {
+        preferences.bridge.confirming = true
+        defer { preferences.bridge.confirming = false }
+        window?.makeKeyAndOrderFront(nil)
+        let alert = NSAlert()
+        alert.messageText = tr("放弃未保存的更改？", "Discard unsaved changes?")
+        alert.addButton(withTitle: tr("继续编辑", "Keep editing"))
+        alert.addButton(withTitle: tr("放弃更改", "Discard changes"))
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if access.busy || access.confirming || editing || closing {
+            showBusyHint()
+            return false
+        }
+        return !access.dirty || confirmDiscard()
+    }
+
     func windowWillClose(_ notification: Notification) {
+        hintTask?.cancel()
+        preferences.bridge.hint = nil
+        preferences.bridge.feedback = nil
         preferences.closeEditor()
         provider = nil
         (notification.object as? NSWindow)?.contentViewController = nil
@@ -329,10 +503,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         let plans = state.ledger.plans
         let mapping = Ownership(plans: plans, nodes: preferences.nodes)
         conflicts = mapping.conflictedPlans
+        unmatched = Set(plans.map(\.id)).subtracting(mapping.owners.values).subtracting(conflicts)
         owners = Set(mapping.owners.keys)
         warning = lastSuccess == nil ? nil : Self.mappingWarning(plans, mapping, unknown: unresolved)
-        preferences.plans = plans
-        preferences.options = state.options
+        if preferences.plans != plans { preferences.plans = plans }
+        if preferences.options != state.options { preferences.options = state.options }
         resets.update(edges: Set(state.ledger.accounts.values.map(\.cycle.end)))
         if plans.isEmpty {
             watcher?.cancel()
@@ -353,15 +528,17 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
     static func mappingWarning(_ plans: [Plan], _ mapping: Ownership, unknown: Int) -> String? {
         // Unselected proxies are normal. Highlight only problems affecting a configured plan.
         guard !plans.isEmpty else { return nil }
+        var messages: [String] = []
         if !mapping.conflicts.isEmpty {
             let names = plans.filter { mapping.conflictedPlans.contains($0.id) }.map(\.name)
-            return ([tr("节点归属冲突", "Overlapping plans")] + names).joined(separator: " · ")
+            messages.append(([tr("节点归属冲突", "Overlapping plans")] + names).joined(separator: " · "))
         }
         let active = Set(mapping.owners.values)
-        let missing = plans.filter { !active.contains($0.id) }.map(\.name)
+        let missing = plans.filter { !active.contains($0.id) && !mapping.conflictedPlans.contains($0.id) }.map(\.name)
         if !missing.isEmpty {
-            return ([tr("未匹配到节点", "No matching proxies")] + missing).joined(separator: " · ")
+            messages.append(([tr("未匹配到节点", "No matching proxies")] + missing).joined(separator: " · "))
         }
+        if !messages.isEmpty { return messages.joined(separator: "\n") }
         return unknown > 0 ? tr("有无法识别的节点，已排除", "Unrecognized nodes excluded") : nil
     }
 
@@ -495,7 +672,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         preferences.onSave = { [weak self] plan, used, stamp, allowTruncation in
             guard let self else { throw CancellationError() }
             let started = Date()
-            try await self.perform(stamp: stamp, allowTruncation: allowTruncation) {
+            let destination: FeedbackTarget? = used == nil ? nil :
+                (self.preferences.quick == plan.id ? .panel(self.panelSession) : .settings)
+            try await self.perform(stamp: stamp, allowTruncation: allowTruncation, feedback: destination) {
                 let prior = self.state.ledger.plans.first { $0.id == plan.id }
                 let rebind = prior.map {
                     $0.nodeIDs != plan.nodeIDs || $0.groupIDs != plan.groupIDs || $0.prefixes != plan.prefixes
@@ -516,6 +695,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         }
         preferences.onRemove = { [weak self] id in try await self?.perform { .delete(id) } }
         preferences.onOrder = { [weak self] ids in try await self?.perform { .order(ids) } }
+        preferences.bridge.onPin = { [weak self] id, value in
+            guard let self else { throw CancellationError() }
+            try await self.perform { .setPinned(id, value) }
+        }
+        preferences.onClearAppearances = { [weak self] in
+            guard let self else { throw CancellationError() }
+            try await self.perform { .clearAppearances }
+        }
         preferences.onOptions = { [weak self] options in
             guard let self else { return }
             try await self.setOptions(options)
@@ -523,8 +710,27 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         preferences.onRetry = { [weak self] in self?.refresh(onDemand: true) }
     }
 
+    private enum FeedbackTarget { case panel(UUID), settings }
+
+    private func showFeedback(_ feedback: CalibrationFeedback, in target: FeedbackTarget) {
+        switch target {
+        case .panel(let session):
+            guard panelSession == session && popover.isShown else { return }
+            panelFeedback = feedback
+        case .settings:
+            guard preferences.isEditing else { return }
+            preferences.bridge.feedback = feedback
+        }
+        feedbackTask?.cancel()
+        feedbackTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            self?.panelFeedback = nil
+            self?.preferences.bridge.feedback = nil
+        }
+    }
+
     private func perform(stamp: EditStamp? = nil, allowTruncation: Bool = false,
-                         _ build: () async throws -> Edit) async throws {
+                         feedback: FeedbackTarget? = nil, _ build: () async throws -> Edit) async throws {
         guard !editing, !closing, !suspended, let journal else {
             throw UserError(tr("请稍后重试", "Please try again shortly"), code: .busy)
         }
@@ -548,6 +754,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
                                                  boundary: boundary, allowTruncation: allowTruncation)
             if sample != nil { lastRun = Date() }
             apply(updated, sample: sample)
+            if let feedback, let result = updated.calibration { showFeedback(result, in: feedback) }
             if let sample { resets.finished(sampled: sample.date, at: Date()) }
         } catch LedgerError.truncation {
             lastRun = .distantPast
@@ -563,11 +770,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         }
     }
 
-    private func setOptions(_ desired: Options) async throws {
+    private func setOptions(_ next: Options) async throws {
         defer { updateSystemStatus() }
         do {
-            try await SystemOptions.shared.apply(desired, from: state.options) {
-                try await perform { .options(desired) }
+            try await SystemOptions.shared.apply(next, from: state.options) {
+                try await perform {
+                    // Merge the current permission even if a system prompt delayed this save.
+                    var desired = next
+                    desired.checkUpdates = state.options.checkUpdates
+                    return .options(desired)
+                }
             }
         } catch let error as UserError {
             throw error
@@ -673,7 +885,7 @@ extension Controller {
                                      "Reading expired. Check again or enter usage manually."))
             guard let self, let check = self.provider else { throw stale }
             do {
-                try await self.perform(stamp: check.stamp) {
+                try await self.perform(stamp: check.stamp, feedback: .settings) {
                     _ = try self.eligiblePlan(id, check.stamp)
                     let sample = try await self.client.prepareCalibration(check.source, plans: self.state.ledger.plans)
                     try Task.checkCancellation()
@@ -696,9 +908,12 @@ extension Controller {
             let keys = tickets.issue(state, versions: preferences.editVersions, now: now)
             return .status(state, now: now, tokens: keys, stale: problem != nil || lastSuccess == nil,
                            conflicts: conflicts)
+        case .redacted:
+            return .redacted(state, now: now, stale: problem != nil || lastSuccess == nil,
+                             unreliable: conflicts.union(unmatched))
         case .calibrate(let input):
             guard state.options.cliWrite else { return .error(.writeDisabled) }
-            guard !editing, !preferences.isEditing, preferences.quick == nil else { return .error(.busy) }
+            guard access.styleAllowed else { return .error(.busy) }
             guard let plan = state.ledger.plans.first(where: { $0.id == input.id }) else { return .error(.notFound) }
             let version = preferences.editVersions[plan.id, default: 0]
             guard let stamp = tickets.lookup(input.token, plan: plan, version: version, now: now)
@@ -707,7 +922,7 @@ extension Controller {
                 let used = try input.used(quota: plan.quota)
                 try await perform(stamp: stamp) {
                     let sample = try await client.sample(forceMapping: true)
-                    guard !preferences.isEditing, preferences.quick == nil else { throw AgentFailure.busy }
+                    guard !access.keepEditor, preferences.quick == nil else { throw AgentFailure.busy }
                     guard state.options.cliWrite, tickets.lookup(input.token, plan: plan, version: version, now: Date()) != nil
                     else { throw AgentFailure.stale }
                     return .save(plan, used, sample)
@@ -717,5 +932,60 @@ extension Controller {
             catch let error as UserError { return .error(error.code) }
             catch { return .error(.failed) }
         }
+    }
+}
+
+extension Controller {
+    private func configureUpdates(_ checker: UpdateChecker) {
+        self.checker = checker
+        let bridge = preferences.bridge
+        checker.onChange = { [weak checker, weak bridge] in
+            guard let checker, let bridge else { return }
+            if bridge.checking != checker.checking { bridge.checking = checker.checking }
+            if bridge.manualVersion != checker.manualVersion { bridge.manualVersion = checker.manualVersion }
+            if bridge.updateMessage != checker.message { bridge.updateMessage = checker.message }
+        }
+        bridge.onUpdateToggle = { [weak self] enabled in
+            guard let self else { throw CancellationError() }
+            try await self.setUpdateChecks(enabled)
+        }
+        bridge.onCheck = { [weak checker] in checker?.checkNow() }
+        bridge.onViewUpdate = { [weak self] version in self?.viewUpdate(version) }
+        checker.setEnabled(state.options.checkUpdates)
+    }
+
+    private func setUpdateChecks(_ enabled: Bool) async throws {
+        updateGeneration += 1
+        let generation = updateGeneration
+        if !enabled {
+            checker?.setEnabled(false)
+            panelVersion = nil
+        }
+        do {
+            try await perform {
+                var options = state.options
+                options.checkUpdates = enabled
+                return .options(options)
+            }
+        } catch {
+            if !enabled, generation == updateGeneration {
+                preferences.bridge.updatePaused = true
+            }
+            throw error
+        }
+        guard generation == updateGeneration else { return }
+        preferences.bridge.updatePaused = false
+        checker?.setEnabled(enabled)
+    }
+
+    func viewUpdate(_ version: String) {
+        guard state.options.checkUpdates, !preferences.bridge.updatePaused,
+              let url = UpdateChecker.releaseURL(version) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    func ignoreUpdate(_ version: String) {
+        checker?.ignore(version)
+        panelVersion = nil
     }
 }

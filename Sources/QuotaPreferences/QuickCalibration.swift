@@ -28,9 +28,10 @@ struct QuickDraft {
 extension PreferencesModel {
     public var quick: UUID? { quickDraft?.plan.id }
     public var quickSaving: Bool { quickDraft?.saving == true }
+    public var quickDirty: Bool { quickDraft?.reading.isEmpty == false }
 
     public func beginQuick(_ plan: Plan) {
-        guard !isEditing, quick == nil else { return }
+        guard !isEditing, quick == nil, !bridge.busy, !bridge.confirming else { return }
         quickError = nil
         quickDraft = QuickDraft(plan: plan, stamp: stamp(plan))
     }
@@ -115,10 +116,8 @@ public struct QuickCalibration: View {
                             .foregroundStyle(.orange)
                     }
                     HStack {
-                        Button(tr("更多校准方式…", "More options…")) {
-                            model.closeQuick()
-                            more()
-                        }.buttonStyle(.link)
+                        // The window owner handles unsaved input for all settings entry points.
+                        Button(tr("更多校准方式…", "More options…"), action: more).buttonStyle(.link)
                         Spacer()
                         Button(tr("取消", "Cancel")) { model.closeQuick() }
                             .keyboardShortcut(.cancelAction)

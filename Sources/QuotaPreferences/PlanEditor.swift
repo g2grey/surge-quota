@@ -2,13 +2,14 @@ import SwiftUI
 import QuotaCore
 
 struct PlanEditor: View {
-    enum Page { case details, matching, usage }
+    enum Page { case details, matching, usage, colors }
     enum Prompt: Identifiable {
-        case discard, confirm(String, Bool), providerZero, error(String)
+        case confirm(String, Bool), providerZero, error(String)
         var id: String { String(describing: self) }
     }
 
     @ObservedObject var model: PreferencesModel
+    @ObservedObject private var bridge: PreferencesBridge
     let session: EditorSession
     let original: Plan
     let stamp: EditStamp?
@@ -17,18 +18,20 @@ struct PlanEditor: View {
     @State private var draft: PlanDraft
     @State private var page: Page
     @State private var prompt: Prompt?
+    @State private var discard = false
     @State private var saving = false
     @StateObject private var provider = ProviderSession()
 
-    init(model: PreferencesModel, session: EditorSession, plan: Plan, stamp: EditStamp?, calibrating: Bool,
+    init(model: PreferencesModel, session: EditorSession, plan: Plan, stamp: EditStamp?, page: Page,
          finish: @escaping @MainActor () -> Void) {
         self.model = model
+        self.bridge = model.bridge
         self.session = session
         self.original = plan
         self.stamp = stamp
         self.finish = finish
         _draft = State(initialValue: PlanDraft(plan))
-        _page = State(initialValue: calibrating ? .usage : .details)
+        _page = State(initialValue: page)
     }
 
     var body: some View {
@@ -42,10 +45,11 @@ struct PlanEditor: View {
                     Text(tr("套餐", "Details")).tag(Page.details)
                     Text(tr("节点归属", "Matching")).tag(Page.matching)
                     Text(tr("用量校准", "Usage")).tag(Page.usage)
+                    Text(tr("配色", "Colors")).tag(Page.colors)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 312)
+                .frame(width: 368)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
@@ -58,6 +62,10 @@ struct PlanEditor: View {
                     .onAppear { if model.editor === session, model.nodes.isEmpty { model.onRetry() } }
             case .usage:
                 calibration
+            case .colors:
+                Form {
+                    AppearanceSection(plan: $draft.plan, options: model.options)
+                }.formStyle(.grouped)
             }
             Divider()
             footer
@@ -75,56 +83,41 @@ struct PlanEditor: View {
             if model.editor === session, page != .usage { provider.cancel(model) }
         }
         .onChange(of: draft) { _, draft in
+            model.report(session, dirty: draft.hasChanges(from: original))
             if model.editor === session, !draft.canCheckProvider(original) { provider.cancel(model) }
         }
+        .onChange(of: prompt != nil || discard) { _, showing in model.report(session, confirming: showing) }
     }
 
     private var details: some View {
         Form {
             Section(tr("套餐信息", "Plan")) {
                 TextField(tr("名称", "Name"), text: $draft.plan.name, prompt: Text(tr("自定义名称", "Plan name")))
+                    .help(tr("仅用于本机识别套餐，请勿填写链接或凭据。", "Use a local label. Never enter links or credentials."))
                 TextField(tr("菜单栏简称", "Menu label"), text: $draft.plan.shortName,
                           prompt: Text(tr("可选，显示前 6 个字符", "Optional, first 6 characters")))
+                    .help(tr("优先显示在菜单栏，最多六个字符。", "Overrides the menu bar label, up to six characters."))
                 if conflictingLabel {
                     hint(tr("简称与其他套餐重复，请调整以便在菜单栏中区分。",
                             "Another plan uses this label. Choose a distinct one for the menu bar."), warning: true)
                 }
                 Toggle(tr("置顶到菜单栏", "Pin to menu bar"), isOn: $draft.plan.pinned)
+                    .help(tr("菜单栏只显示排在最前的三个置顶套餐。", "The menu bar shows the first three pinned plans."))
                 LabeledContent(tr("总额度", "Allowance")) {
                     TextField(tr("额度数值", "Amount"), text: $draft.limit, prompt: Text("0"))
                         .labelsHidden().multilineTextAlignment(.trailing).frame(width: 165)
+                        .help(tr("服务商每个计费周期提供的总流量。", "The full allowance for each billing cycle."))
                     Picker(tr("单位", "Unit"), selection: Binding(get: { draft.plan.unit }, set: { draft.setUnit($0) })) {
                         Text("GiB").tag(VolumeUnit.gib)
                         Text("GB").tag(VolumeUnit.gb)
                     }
                     .labelsHidden().pickerStyle(.segmented).frame(width: 115)
+                    .help(tr("切换单位换算数值，保持原有字节数。", "Convert units without changing the byte count."))
                 }
                 hint(tr("1 GiB = 1,073,741,824 字节，1 GB = 1,000,000,000 字节。切换单位时数值会自动换算。",
                         "1 GiB = 1,073,741,824 bytes. 1 GB = 1,000,000,000 bytes. Amounts convert automatically."))
             }
-            Section(tr("每月重置", "Monthly reset")) {
-                LabeledContent(tr("日期和时间", "Day and time")) {
-                    Picker(tr("每月重置日", "Day of month"), selection: $draft.plan.day) {
-                        ForEach(1...31, id: \.self) { day in
-                            Text(tr("\(day) 日", "Day \(day)")).tag(day)
-                        }
-                    }.labelsHidden().frame(width: 102)
-                    Picker(tr("小时", "Hour"), selection: $draft.plan.hour) {
-                        ForEach(0...23, id: \.self) { Text(String(format: "%02d", $0)).tag($0) }
-                    }.labelsHidden().frame(width: 65)
-                    Text(":")
-                    Picker(tr("分钟", "Minute"), selection: $draft.plan.minute) {
-                        ForEach(0...59, id: \.self) { Text(String(format: "%02d", $0)).tag($0) }
-                    }.labelsHidden().frame(width: 65)
-                }
-                LabeledContent(tr("时区", "Time zone")) {
-                    ZonePicker(zone: $draft.plan.timeZone)
-                }
-                if draft.plan.day > 28 {
-                    hint(tr("短月在月末重置，下月恢复原定日期。", "Short months reset on the last day. The original day resumes next month."))
-                }
-                LabeledContent(tr("本期", "Current cycle"), value: cycleText)
-            }
+            ResetSection(plan: $draft.plan, monthlyDay: $draft.plan.day)
         }
         .formStyle(.grouped)
     }
@@ -150,7 +143,9 @@ struct PlanEditor: View {
     private var cycleText: String {
         let plan = draft.value
         let cycle = Cycle(plan: plan, at: Date())
+        guard cycle.start < cycle.end else { return "—" }
         let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
         formatter.timeZone = TimeZone(identifier: plan.timeZone)
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         return "\(formatter.string(from: cycle.start)) – \(formatter.string(from: cycle.end))"
@@ -166,6 +161,18 @@ struct PlanEditor: View {
                     .onAppear {
                         if model.editor === session { provider.resolve(model, id: original.id, stamp: stamp) }
                     }
+            } else if !isNew, draft.reading.isEmpty {
+                Section(tr("服务商核对", "Check with provider")) {
+                    if draft.hasChanges(from: original) {
+                        hint(tr("请先保存套餐更改，再核对服务商用量。", "Save changes before checking with your provider."))
+                    } else {
+                        hint(tr("核对需要独立的订阅组，且不能混用前缀或手选节点。你仍可手动校准。",
+                                "Checking requires one subscription source without prefixes or manually selected proxies. You can still calibrate manually."))
+                    }
+                }
+            }
+            if !isNew {
+                Section { AgentGuideRow(guide: .check) }
             }
             Section(tr("本期读数", "Current cycle")) {
                 LabeledContent(tr("套餐", "Plan"), value: plan.name.isEmpty ? "—" : plan.name)
@@ -174,15 +181,28 @@ struct PlanEditor: View {
                 LabeledContent(tr("总额度", "Allowance"), value: Amount.display(plan.quota, in: unit))
                 LabeledContent(changedCycle ? tr("原周期已用", "Previous cycle usage") : tr("校准前已用", "Previous usage"),
                                value: old.map { Amount.display($0, in: unit) } ?? tr("待校准", "Not calibrated"))
+                if !changedCycle, !isNew {
+                    let current = Cycle(plan: plan, at: Date())
+                    if let date = bridge.issueAt[plan.id], current.start <= date, date < current.end {
+                        LabeledContent(old == nil ? tr("检测到错过重置", "Missed reset detected")
+                                       : tr("检测到计数中断", "Counter gap detected"),
+                                       value: timestamp(date, plan: plan))
+                    }
+                    if let date = bridge.calibratedAt[plan.id], current.start <= date, date < current.end {
+                        LabeledContent(tr("最近校准", "Last calibrated"), value: timestamp(date, plan: plan))
+                    }
+                }
             }
             Section(tr("手动校准", "Manual calibration")) {
                 Picker(tr("输入方式", "Enter"), selection: Binding(get: { draft.remaining }, set: { draft.setRemaining($0) })) {
                     Text(tr("已用量", "Used")).tag(false)
                     Text(tr("剩余量", "Remaining")).tag(true)
                 }.pickerStyle(.segmented)
+                .help(tr("可输入本期已用量或剩余量，另一项会自动换算。", "Enter used or remaining data and the other value is calculated."))
                 LabeledContent(draft.remaining ? tr("剩余量", "Remaining") : tr("已用量", "Used")) {
                     TextField(tr("最新读数", "Reading"), text: $draft.reading, prompt: Text(tr("输入数值", "Enter amount")))
                         .labelsHidden().multilineTextAlignment(.trailing).frame(width: 175)
+                        .help(tr("填服务商最新读数。未知请留空，零表示确实没有使用或没有余额。", "Enter the latest provider reading. Leave unknown amounts blank. Zero is a real reading."))
                     Text(unit.rawValue)
                 }
                 if let used = draft.used {
@@ -202,6 +222,12 @@ struct PlanEditor: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private func timestamp(_ date: Date, plan: Plan) -> String {
+        let format = Date.FormatStyle(date: .abbreviated, time: .standard,
+                                      timeZone: TimeZone(identifier: plan.timeZone) ?? .current)
+        return date.formatted(format)
     }
 
     private func providerSection(_ stamp: EditStamp) -> some View {
@@ -226,7 +252,7 @@ struct PlanEditor: View {
                     if let local = provider.previous {
                         let delta = preview.used - local
                         LabeledContent(tr("与读取时本机用量之差", "Difference from local reading"),
-                                       value: (delta > 0 ? "+" : delta < 0 ? "−" : "") + Amount.display(abs(delta), in: unit))
+                                       value: Amount.difference(delta, in: unit))
                     }
                     if preview.overLimit {
                         hint(tr("服务商读数超过总额，将按额度耗尽处理。",
@@ -240,6 +266,7 @@ struct PlanEditor: View {
                             else { provider.apply(model, id: id, finish: finish) }
                         }.buttonStyle(.borderedProminent)
                         Button(tr("放弃读数", "Discard reading")) { provider.cancel(model) }
+                            .help(tr("保留原用量。已发出的请求无法撤回。", "Keep the previous usage. The request already sent cannot be recalled."))
                     }
                 } else {
                     HStack {
@@ -247,6 +274,7 @@ struct PlanEditor: View {
                                 "Check this source first. Fetch contacts it once without saving the URL."))
                         Spacer()
                         Button(tr("读取用量", "Fetch usage")) { provider.read(model, id: id) }
+                            .help(tr("仅访问上方来源一次，确认前不会修改用量。", "Contact this source once. Usage changes only after you confirm."))
                     }
                 }
             } else {
@@ -254,6 +282,7 @@ struct PlanEditor: View {
                     if let message = provider.message { hint(message, warning: true) }
                     Spacer()
                     Button(tr("重新核对来源", "Check source again")) { provider.resolve(model, id: id, stamp: stamp) }
+                        .help(tr("从当前 Surge 配置重新识别来源，不联系服务商。", "Identify the current source locally without contacting the provider."))
                 }
             }
         }
@@ -281,14 +310,15 @@ struct PlanEditor: View {
             }
             Spacer()
             Button(tr("取消", "Cancel")) {
-                if draft != PlanDraft(original) { prompt = .discard } else { finish() }
+                if draft.hasChanges(from: original) { discard = true } else { finish() }
             }
             .keyboardShortcut(.cancelAction)
-            if isNew && page != .usage {
+            .discardChanges($discard, onDiscard: finish)
+            if isNew && (page == .details || page == .matching) {
                 Button(tr("下一步", "Next")) {
-                    page = page == .details ? .matching : .usage
+                    page = page == .matching ? .usage : .matching
                 }
-                .disabled(page == .details && (draft.value.name.isEmpty || draft.value.quota <= 0))
+                .disabled(page == .details && (draft.value.name.isEmpty || draft.value.quota <= 0 || draft.plan.fixedReset?.valid == false))
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
             } else {
@@ -298,7 +328,7 @@ struct PlanEditor: View {
                     if changes.isEmpty { save(allowTruncation: false) }
                     else { prompt = .confirm(changes.joined(separator: "\n\n"), allowance != nil) }
                 }
-                .disabled(inputError != nil || (!isNew && draft == PlanDraft(original)))
+                .disabled(inputError != nil || (!isNew && !draft.hasChanges(from: original)))
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
             }
@@ -325,8 +355,13 @@ struct PlanEditor: View {
         var lines: [String] = []
         if !isNew {
             if let allowance { lines.append(allowance) }
-            if changedCycle, draft.used == nil {
-                lines.append(tr("重置规则改变了本期范围。保存后需要重新校准。", "This changes the billing period. Calibration will be required."))
+            if changedCycle {
+                lines.append(draft.used.map {
+                    let amount = Amount.display($0, in: plan.unit)
+                    return tr("本期范围已改变。请确认新周期已用量为 \(amount)。",
+                              "The billing period changed. Confirm usage of \(amount) for the new cycle.")
+                } ?? tr("本期范围已改变。保存后原用量将不再沿用，需要重新校准。",
+                        "The billing period changed. Saving discards previous usage and requires recalibration."))
             }
             if plan.prefixes != original.prefixes || plan.groupIDs != original.groupIDs || plan.nodeIDs != original.nodeIDs {
                 lines.append(tr("新归属仅影响此后的流量，不转移历史用量。", "New matches affect future traffic only. Past usage will not move."))
@@ -352,10 +387,6 @@ struct PlanEditor: View {
 
     private func alert(_ choice: Prompt) -> Alert {
         switch choice {
-        case .discard:
-            return Alert(title: Text(tr("放弃未保存的更改？", "Discard unsaved changes?")),
-                         primaryButton: .destructive(Text(tr("放弃", "Discard")), action: finish),
-                         secondaryButton: .cancel(Text(tr("继续编辑", "Keep Editing"))))
         case .confirm(let message, let allowTruncation):
             return Alert(title: Text(tr("保存「\(draft.value.name)」？", "Save “\(draft.value.name)”?")),
                          message: Text(message), primaryButton: .default(Text(tr("保存", "Save"))) { save(allowTruncation: allowTruncation) },
@@ -375,10 +406,14 @@ struct PlanEditor: View {
         if let error = inputError { prompt = .error(error); return }
         provider.cancel(model)
         saving = true
+        model.report(session, busy: true)
         let plan = draft.value
         let used = draft.used
         Task {
-            defer { saving = false }
+            defer {
+                saving = false
+                model.report(session, busy: false)
+            }
             do {
                 try await model.onSave(plan, used, stamp, allowTruncation)
                 finish()
@@ -386,31 +421,5 @@ struct PlanEditor: View {
                 prompt = .error(error.localizedDescription)
             }
         }
-    }
-}
-
-private struct ZonePicker: View {
-    @Binding var zone: String
-    @State private var showing = false
-    @State private var query = ""
-
-    var body: some View {
-        Button(zone) { query = ""; showing = true }
-            .popover(isPresented: $showing) {
-                VStack(spacing: 8) {
-                    TextField(tr("搜索时区", "Search time zones"), text: $query)
-                        .textFieldStyle(.roundedBorder)
-                    Button(tr("使用本机时区", "Use current time zone")) {
-                        zone = TimeZone.current.identifier
-                        showing = false
-                    }
-                    List(TimeZone.knownTimeZoneIdentifiers.filter {
-                        query.isEmpty || $0.localizedCaseInsensitiveContains(query)
-                    }, id: \.self) { identifier in
-                        Button(identifier) { zone = identifier; showing = false }.buttonStyle(.plain)
-                    }
-                }
-                .padding(12).frame(width: 300, height: 330)
-            }
     }
 }
