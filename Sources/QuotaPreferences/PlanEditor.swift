@@ -1,0 +1,331 @@
+import SwiftUI
+import QuotaCore
+
+struct PlanEditor: View {
+    enum Page { case details, matching, usage }
+    enum Prompt: Identifiable {
+        case discard, confirm(String), error(String)
+        var id: String { String(describing: self) }
+    }
+
+    @ObservedObject var model: PreferencesModel
+    let original: Plan
+    let isNew: Bool
+    let finish: @MainActor () -> Void
+    @State private var draft: PlanDraft
+    @State private var page: Page
+    @State private var prompt: Prompt?
+    @State private var saving = false
+
+    init(model: PreferencesModel, plan: Plan, isNew: Bool, calibrating: Bool,
+         finish: @escaping @MainActor () -> Void) {
+        self.model = model
+        self.original = plan
+        self.isNew = isNew
+        self.finish = finish
+        _draft = State(initialValue: PlanDraft(plan))
+        _page = State(initialValue: calibrating ? .usage : .details)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label(isNew ? tr("添加套餐", "New Plan") : original.name, systemImage: "chart.bar.xaxis")
+                    .font(.headline)
+                    .lineLimit(1)
+                Spacer()
+                Picker(tr("编辑内容", "Edit"), selection: $page) {
+                    Text(tr("套餐", "Details")).tag(Page.details)
+                    Text(tr("节点归属", "Matching")).tag(Page.matching)
+                    Text(tr("用量校准", "Usage")).tag(Page.usage)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 312)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            Divider()
+            switch page {
+            case .details:
+                details
+            case .matching:
+                NodePicker(model: model, draft: $draft)
+            case .usage:
+                calibration
+            }
+            Divider()
+            footer
+        }
+        .disabled(saving)
+        .alert(item: $prompt, content: alert)
+    }
+
+    private var details: some View {
+        Form {
+            Section(tr("套餐信息", "Plan")) {
+                TextField(tr("名称", "Name"), text: $draft.plan.name, prompt: Text(tr("自定义名称", "Plan name")))
+                TextField(tr("菜单栏简称", "Menu label"), text: $draft.plan.shortName,
+                          prompt: Text(tr("可选，显示前 6 个字符", "Optional, first 6 characters")))
+                if conflictingLabel {
+                    hint(tr("简称与其他套餐重复，请调整以便在菜单栏中区分。",
+                            "Another plan uses this label. Choose a distinct one for the menu bar."), warning: true)
+                }
+                Toggle(tr("置顶到菜单栏", "Pin to menu bar"), isOn: $draft.plan.pinned)
+                LabeledContent(tr("总额度", "Allowance")) {
+                    TextField(tr("额度数值", "Amount"), text: $draft.limit, prompt: Text("0"))
+                        .labelsHidden().multilineTextAlignment(.trailing).frame(width: 165)
+                    Picker(tr("单位", "Unit"), selection: Binding(get: { draft.plan.unit }, set: { draft.setUnit($0) })) {
+                        Text("GiB").tag(VolumeUnit.gib)
+                        Text("GB").tag(VolumeUnit.gb)
+                    }
+                    .labelsHidden().pickerStyle(.segmented).frame(width: 115)
+                }
+                hint(tr("1 GiB = 1,073,741,824 字节，1 GB = 1,000,000,000 字节。切换单位时数值会自动换算。",
+                        "1 GiB = 1,073,741,824 bytes. 1 GB = 1,000,000,000 bytes. Amounts convert automatically."))
+            }
+            Section(tr("每月重置", "Monthly reset")) {
+                LabeledContent(tr("日期和时间", "Day and time")) {
+                    Picker(tr("每月重置日", "Day of month"), selection: $draft.plan.day) {
+                        ForEach(1...31, id: \.self) { day in
+                            Text(tr("\(day) 日", "Day \(day)")).tag(day)
+                        }
+                    }.labelsHidden().frame(width: 102)
+                    Picker(tr("小时", "Hour"), selection: $draft.plan.hour) {
+                        ForEach(0...23, id: \.self) { Text(String(format: "%02d", $0)).tag($0) }
+                    }.labelsHidden().frame(width: 65)
+                    Text(":")
+                    Picker(tr("分钟", "Minute"), selection: $draft.plan.minute) {
+                        ForEach(0...59, id: \.self) { Text(String(format: "%02d", $0)).tag($0) }
+                    }.labelsHidden().frame(width: 65)
+                }
+                LabeledContent(tr("时区", "Time zone")) {
+                    ZonePicker(zone: $draft.plan.timeZone)
+                }
+                if draft.plan.day > 28 {
+                    hint(tr("短月在月末重置，下月恢复原定日期。", "Short months reset on the last day. The original day resumes next month."))
+                }
+                LabeledContent(tr("本期", "Current cycle"), value: cycleText)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func hint(_ text: String, warning: Bool = false) -> some View {
+        Text(text).font(.callout).foregroundStyle(warning ? Color.orange : Color.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var conflictingLabel: Bool {
+        let key = QuotaText.label(draft.value, style: model.options.style)
+        return !key.isEmpty && model.plans.contains {
+            $0.id != original.id && QuotaText.label($0, style: model.options.style)
+                .localizedCaseInsensitiveCompare(key) == .orderedSame
+        }
+    }
+
+    private var changedCycle: Bool {
+        let now = Date()
+        return !isNew && Cycle(plan: original, at: now) != Cycle(plan: draft.value, at: now)
+    }
+
+    private var cycleText: String {
+        let plan = draft.value
+        let cycle = Cycle(plan: plan, at: Date())
+        let formatter = DateFormatter()
+        formatter.timeZone = TimeZone(identifier: plan.timeZone)
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return "\(formatter.string(from: cycle.start)) – \(formatter.string(from: cycle.end))"
+    }
+
+    private var calibration: some View {
+        let plan = draft.value
+        let unit = plan.unit
+        let old = model.usage[plan.id]
+        return Form {
+            Section(tr("本期读数", "Current cycle")) {
+                LabeledContent(tr("套餐", "Plan"), value: plan.name.isEmpty ? "—" : plan.name)
+                LabeledContent(tr("周期", "Period"), value: cycleText)
+                LabeledContent(tr("时区", "Time zone"), value: plan.timeZone)
+                LabeledContent(tr("总额度", "Allowance"), value: Amount.display(plan.quota, in: unit))
+                LabeledContent(changedCycle ? tr("原周期已用", "Previous cycle usage") : tr("校准前已用", "Previous usage"),
+                               value: old.map { Amount.display($0, in: unit) } ?? tr("待校准", "Not calibrated"))
+            }
+            Section(tr("按服务商当前读数校准", "Calibrate with your provider’s current reading")) {
+                Picker(tr("输入方式", "Enter"), selection: Binding(get: { draft.remaining }, set: { draft.setRemaining($0) })) {
+                    Text(tr("已用量", "Used")).tag(false)
+                    Text(tr("剩余量", "Remaining")).tag(true)
+                }.pickerStyle(.segmented)
+                LabeledContent(draft.remaining ? tr("剩余量", "Remaining") : tr("已用量", "Used")) {
+                    TextField(tr("最新读数", "Reading"), text: $draft.reading, prompt: Text(tr("输入数值", "Enter amount")))
+                        .labelsHidden().multilineTextAlignment(.trailing).frame(width: 175)
+                    Text(unit.rawValue)
+                }
+                if let used = draft.used {
+                    LabeledContent(tr("校准后已用", "New usage"), value: Amount.display(used, in: unit))
+                    LabeledContent(tr("校准后剩余", "New balance"), value: Amount.display(plan.quota - used, in: unit))
+                }
+                if changedCycle {
+                    hint(tr("本期范围已改变。请填写新周期用量，或留空稍后校准。",
+                            "Your billing period changed. Enter the new usage or leave blank to calibrate later."), warning: true)
+                } else if old == nil {
+                    hint(tr("可留空稍后校准。确认本期未使用时请输入 0 已用量。",
+                            "Leave blank to calibrate later. To start at zero usage, explicitly enter 0 under Used."))
+                } else {
+                    hint(tr("留空则沿用本期用量，最高为新额度。校准只影响此套餐，不会清空 Surge 统计。",
+                            "Leave blank to keep usage up to the new allowance. Only this plan changes. Surge counters stay intact."))
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var inputError: String? {
+        if let error = draft.validationError { return error }
+        let names = Set(model.nodes.map(\.name))
+        if draft.value.prefixes.contains(where: names.contains) {
+            return tr("完整节点名请改用手动选择", "Select exact node names in Matching instead")
+        }
+        return nil
+    }
+
+    private var footer: some View {
+        HStack(spacing: 10) {
+            if saving {
+                ProgressView().controlSize(.small)
+                Text(tr("正在保存…", "Saving…"))
+            } else if let error = inputError {
+                Text(error).foregroundStyle(.secondary)
+            } else {
+                status
+            }
+            Spacer()
+            Button(tr("取消", "Cancel")) {
+                if draft != PlanDraft(original) { prompt = .discard } else { finish() }
+            }
+            .keyboardShortcut(.cancelAction)
+            if isNew && page != .usage {
+                Button(tr("下一步", "Next")) {
+                    page = page == .details ? .matching : .usage
+                }
+                .disabled(page == .details && (draft.value.name.isEmpty || draft.value.quota <= 0))
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+            } else {
+                Button(draft.used == nil ? tr("保存", "Save") : tr("保存并校准", "Save & Calibrate")) {
+                    let changes = warnings
+                    if changes.isEmpty { save() } else { prompt = .confirm(changes.joined(separator: "\n\n")) }
+                }
+                .disabled(inputError != nil || (!isNew && draft == PlanDraft(original)))
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 13)
+    }
+
+    private var status: some View {
+        let match = MatchPreview(plan: draft.value, others: model.plans, nodes: model.nodes)
+        return HStack(spacing: 8) {
+            Image(systemName: "network")
+            Text(tr("\(match.matched.count) 个节点", "\(match.matched.count) matched"))
+            if !match.conflicts.isEmpty {
+                Text(tr("\(match.conflicts.count) 个冲突", "\(match.conflicts.count) conflicts"))
+                    .foregroundStyle(.orange)
+            }
+        }
+        .font(.callout).foregroundStyle(.secondary)
+    }
+
+    private var warnings: [String] {
+        let plan = draft.value
+        var lines: [String] = []
+        if !isNew {
+            if plan.quota < (model.usage[plan.id] ?? 0) {
+                lines.append(tr("总额度低于本期已用量，超出部分将被截断。再次调高额度无法恢复原值。",
+                                "This allowance is below current usage. Any excess will be permanently discarded."))
+            }
+            if changedCycle, draft.used == nil {
+                lines.append(tr("重置规则改变了本期范围。保存后需要重新校准。", "This changes the billing period. Calibration will be required."))
+            }
+            if plan.prefixes != original.prefixes || plan.groupIDs != original.groupIDs || plan.nodeIDs != original.nodeIDs {
+                lines.append(tr("新归属仅影响此后的流量，不转移历史用量。", "New matches affect future traffic only. Past usage will not move."))
+            }
+        }
+        if let used = draft.used, used == 0, let previous = model.usage[plan.id], previous > 0 {
+            lines.append(tr("本期已用量将清零。", "Usage for this cycle will reset to zero."))
+        }
+        let match = MatchPreview(plan: plan, others: model.plans, nodes: model.nodes)
+        if match.matched.isEmpty {
+            lines.append(tr("当前没有匹配节点。匹配成功前无法记录新增用量。",
+                            "No proxies match right now. New traffic cannot be counted until one matches."))
+        }
+        if !match.conflicts.isEmpty {
+            lines.append(tr("存在归属冲突。冲突的节点暂不计量。", "Conflicting proxies will not be counted until resolved."))
+        }
+        if !match.reassigned.isEmpty {
+            lines.append(tr("手动指定的 \(match.reassigned.count) 个节点今后归入此套餐，其他套餐将不再计入这些节点的新流量。",
+                            "\(match.reassigned.count) manually selected proxies will count towards this plan instead of their previous plan."))
+        }
+        return lines
+    }
+
+    private func alert(_ choice: Prompt) -> Alert {
+        switch choice {
+        case .discard:
+            return Alert(title: Text(tr("放弃未保存的更改？", "Discard unsaved changes?")),
+                         primaryButton: .destructive(Text(tr("放弃", "Discard")), action: finish),
+                         secondaryButton: .cancel(Text(tr("继续编辑", "Keep Editing"))))
+        case .confirm(let message):
+            return Alert(title: Text(tr("保存「\(draft.value.name)」？", "Save “\(draft.value.name)”?")),
+                         message: Text(message), primaryButton: .default(Text(tr("保存", "Save")), action: save),
+                         secondaryButton: .cancel(Text(tr("取消", "Cancel"))))
+        case .error(let message):
+            return Alert(title: Text(tr("未保存", "Not saved")), message: Text(message),
+                         dismissButton: .default(Text(tr("好", "OK"))))
+        }
+    }
+
+    private func save() {
+        guard !saving, inputError == nil else { return }
+        saving = true
+        let plan = draft.value
+        let used = draft.used
+        Task {
+            defer { saving = false }
+            do {
+                try await model.onSave(plan, used)
+                finish()
+            } catch {
+                prompt = .error(error.localizedDescription)
+            }
+        }
+    }
+}
+
+private struct ZonePicker: View {
+    @Binding var zone: String
+    @State private var showing = false
+    @State private var query = ""
+
+    var body: some View {
+        Button(zone) { query = ""; showing = true }
+            .popover(isPresented: $showing) {
+                VStack(spacing: 8) {
+                    TextField(tr("搜索时区", "Search time zones"), text: $query)
+                        .textFieldStyle(.roundedBorder)
+                    Button(tr("使用本机时区", "Use current time zone")) {
+                        zone = TimeZone.current.identifier
+                        showing = false
+                    }
+                    List(TimeZone.knownTimeZoneIdentifiers.filter {
+                        query.isEmpty || $0.localizedCaseInsensitiveContains(query)
+                    }, id: \.self) { identifier in
+                        Button(identifier) { zone = identifier; showing = false }.buttonStyle(.plain)
+                    }
+                }
+                .padding(12).frame(width: 300, height: 330)
+            }
+    }
+}

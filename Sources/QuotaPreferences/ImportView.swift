@@ -1,0 +1,348 @@
+import QuotaCore
+import SwiftUI
+
+enum ImportMethod { case local, link }
+
+struct ImportView: View {
+    @ObservedObject var model: PreferencesModel
+    let method: ImportMethod
+    let finish: @MainActor () -> Void
+
+    @State private var input = ""
+    @State private var rows = [ImportDraft]()
+    @State private var task: Task<Void, Never>?
+    @State private var saving = false
+    @State private var error: String?
+    @FocusState private var focusLink: Bool
+
+    private var pendingLink: Bool { method == .link && rows.isEmpty }
+    private var busy: Bool { task != nil }
+    private var selected: [ImportDraft] { rows.filter(\.selected) }
+    private var toRead: Set<String> {
+        Set(selected.filter { $0.canFetch && !$0.fetched && reasonToSkip($0) == nil }.map(\.id))
+    }
+    private var selections: [ImportSelection] { selected.compactMap(\.selection) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label(method == .local ? tr("从 Surge 导入", "Import from Surge") : tr("粘贴订阅链接", "Paste Subscription Link"),
+                      systemImage: method == .local ? "square.and.arrow.down" : "link").font(.headline)
+                Spacer()
+                if busy { ProgressView().controlSize(.small) }
+                if !rows.isEmpty {
+                    Text(tr("已选 \(selected.count) / \(rows.count)", "\(selected.count) of \(rows.count) selected"))
+                        .foregroundStyle(.secondary).monospacedDigit()
+                }
+            }
+            .padding(.horizontal, 20).padding(.vertical, 15)
+            Divider()
+            Group {
+                if pendingLink {
+                    linkEntry
+                } else if rows.isEmpty {
+                    emptyState
+                } else {
+                    table
+                }
+            }.disabled(busy)
+            Divider()
+            footer
+        }
+        .onAppear {
+            model.isEditing = true
+            model.cancelImport = {
+                let pending = task
+                cancel()
+                return pending
+            }
+            if method == .local { scan() } else { focusLink = true }
+        }
+        .onDisappear {
+            model.isEditing = false
+            model.cancelImport = nil
+            task?.cancel()
+            input = ""
+        }
+    }
+
+    private var linkEntry: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(tr("订阅链接", "Subscription URL")).font(.headline)
+            SecureField(tr("粘贴 HTTPS 订阅链接", "Paste an HTTPS subscription URL"), text: $input)
+                .focused($focusLink).textFieldStyle(.roundedBorder).controlSize(.large)
+                .autocorrectionDisabled()
+            Text(tr("点击「读取订阅」后仅访问该地址一次，匹配当前 Surge 节点并读取可用的额度和用量。不会保存链接或更改 Surge。",
+                    "Read Subscription contacts this URL once to match local proxies and check available usage. The URL is not saved and Surge stays unchanged."))
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }.padding(40).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            if busy {
+                Text(tr("正在扫描当前 Surge 配置…", "Scanning the active Surge profile…"))
+            } else {
+                Image(systemName: "doc.text.magnifyingglass").font(.title)
+                Text(tr("未找到可独立导入的订阅", "No separate subscriptions found")).font(.headline)
+                Text(tr("请检查 Surge 是否运行，或返回粘贴订阅链接、手动添加。",
+                        "Check that Surge is running or go back to paste a link or add a plan manually."))
+                    .foregroundStyle(.secondary)
+                Button(tr("重新扫描", "Scan Again"), action: scan)
+            }
+        }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var table: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if method == .local {
+                HStack(spacing: 12) {
+                    Text(tr("已在本机完成匹配。读取时仅访问所选订阅一次，补全空白读数，不保存链接。",
+                            "Matched locally. Fetch fills blank fields with one request per selected subscription. Links are not saved."))
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button(tr("读取所选额度和用量", "Fetch Allowance & Usage"), action: fetch)
+                        .disabled(toRead.isEmpty).fixedSize()
+                }
+            }
+            HStack(spacing: 8) {
+                Text(tr("套餐名称", "Plan")).padding(.leading, 24).frame(maxWidth: .infinity, alignment: .leading)
+                Text(tr("总额度", "Allowance")).frame(width: 100)
+                Text(tr("本期已用", "Used")).frame(width: 108)
+                Text(tr("单位", "Unit")).frame(width: 71)
+                Text(tr("每月重置日", "Reset day")).frame(width: 84)
+            }
+            .padding(.horizontal, 10).font(.callout).foregroundStyle(.secondary)
+            ScrollView {
+                VStack(spacing: 8) {
+                    ForEach($rows) { $row in
+                        rowView($row)
+                    }
+                }.padding(.vertical, 2)
+            }
+            Text(tr("已用量可留空，稍后校准。请选择每月重置日，默认使用本机时区 00:00，导入后可调整。",
+                    "Leave usage blank to calibrate later. Choose the monthly reset day. Local midnight is the default and can be edited later."))
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }.padding(.horizontal, 18).padding(.vertical, 16)
+    }
+
+    private func rowView(_ binding: Binding<ImportDraft>) -> some View {
+        let row = binding.wrappedValue
+        let blocked = reasonToSkip(row)
+        let issue = validation(row)
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                if !row.needsNodeReview {
+                    Toggle(row.draft.plan.name, isOn: binding.selected).labelsHidden()
+                        .toggleStyle(.checkbox).disabled(!row.selected && blocked != nil)
+                }
+                HStack(spacing: 8) {
+                    TextField(tr("名称", "Name"), text: binding.draft.plan.name)
+                        .frame(maxWidth: .infinity)
+                    ImportAmountField(title: tr("总额度", "Allowance"), unit: row.draft.plan.unit, exact: binding.draft.limit)
+                        .frame(width: 100)
+                    ImportAmountField(title: tr("可留空", "Optional"), unit: row.draft.plan.unit, exact: binding.draft.reading)
+                        .frame(width: 108)
+                    Picker(tr("单位", "Unit"), selection: Binding(get: { binding.wrappedValue.draft.plan.unit },
+                                                                set: { binding.wrappedValue.draft.setUnit($0) })) {
+                        ForEach(VolumeUnit.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }.labelsHidden().frame(width: 71)
+                    Picker(tr("重置日", "Reset day"), selection: binding.day) {
+                        Text(tr("请选择", "Choose")).tag(0)
+                        ForEach(1...31, id: \.self) { day in
+                            Text(tr("\(day) 日", "Day \(day)")).tag(day)
+                        }
+                    }.labelsHidden().frame(width: 84)
+                }.disabled((!row.selected && !row.needsNodeReview) || blocked != nil)
+            }
+            .padding(.leading, row.needsNodeReview ? 24 : 0)
+            .textFieldStyle(.roundedBorder)
+            HStack(spacing: 8) {
+                Text(tr("\(row.matched) 个节点", "\(row.matched) proxies")).foregroundStyle(.secondary)
+                if let problem = blocked ?? issue {
+                    Text(problem).foregroundStyle(.orange)
+                } else if row.failed {
+                    Text(tr("读取失败，可重试或手动填写", "Read failed. Retry or enter manually.")).foregroundStyle(.orange)
+                } else if row.exhausted {
+                    Text(tr("已耗尽，按总额度封顶", "Allowance exhausted · usage capped")).foregroundStyle(.red)
+                } else if (row.fetched || method == .link) && (row.draft.limit.isEmpty || row.draft.reading.isEmpty) {
+                    Text(tr("没有完整读数，可手动补充", "Incomplete reading. Fill in missing values manually."))
+                        .foregroundStyle(.secondary)
+                } else if !row.canFetch && method == .local {
+                    Text(tr("此来源不支持在线读取，请手动填写", "Enter amounts manually for this source."))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .font(.caption).padding(.leading, 23)
+            if row.needsNodeReview && blocked == nil {
+                Divider()
+                Label {
+                    Text(tr("只能按名称匹配。不同订阅可能有同名节点，请逐一核对。",
+                            "Matched by name only. Other subscriptions may use the same names. Check each proxy."))
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    ForEach(model.nodes.filter { row.draft.plan.nodeIDs.contains($0.id) }) { node in
+                        Text(verbatim: node.name).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.leading, 22)
+                Toggle(tr("我确认以上节点属于此订阅", "I confirm these proxies belong to this subscription"),
+                       isOn: binding.selected).toggleStyle(.checkbox)
+            }
+        }
+        .padding(10)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private func reasonToSkip(_ row: ImportDraft) -> String? {
+        if row.matched == 0 {
+            return tr("无法确认与本机节点的对应关系，请手动添加", "No reliable local match. Add manually.")
+        }
+        if row.needsNodeReview && !row.draft.plan.nodeIDs.isSubset(of: model.nodes.map(\.id)) {
+            return tr("节点已变化，请返回并重新读取订阅", "Proxies changed. Go back and read the subscription again.")
+        }
+        if row.overlaps(model.plans, nodes: model.nodes) {
+            return row.selected && !row.needsNodeReview
+                ? tr("节点已归属其他套餐，请取消勾选", "Proxies already assigned. Deselect this row.")
+                : tr("节点已归属其他套餐，已跳过", "Already assigned to another plan. Skipped.")
+        }
+        return nil
+    }
+
+    private func validation(_ row: ImportDraft) -> String? {
+        guard row.selected else { return nil }
+        let others = selected.filter { $0.id != row.id }.map { $0.draft.value }
+        if row.overlaps(others, nodes: model.nodes) {
+            return tr("所选套餐节点重叠，请只选其中一个", "Overlapping proxies. Select only one plan.")
+        }
+        let plan = row.draft.value
+        if (model.plans + others).contains(where: { $0.name.localizedCaseInsensitiveCompare(plan.name) == .orderedSame }) ||
+            model.nodes.contains(where: { $0.name == plan.name }) {
+            return tr("请改用不同的套餐名称", "Choose a different plan name")
+        }
+        if row.draft.limit.isEmpty && !plan.name.isEmpty && !plan.name.contains("://") { return nil }
+        return row.draft.validationError
+    }
+
+    private var footer: some View {
+        HStack(spacing: 12) {
+            if let error {
+                Text(error).foregroundStyle(.red).font(.callout).fixedSize(horizontal: false, vertical: true)
+            } else if !selected.isEmpty && !busy {
+                if selected.contains(where: { $0.draft.limit.isEmpty }) {
+                    Text(tr("请读取或填写总额度", "Fetch or enter the allowance")).foregroundStyle(.secondary)
+                } else if selected.contains(where: { $0.day == 0 }) {
+                    Text(tr("请选择每月重置日", "Choose a monthly reset day")).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Button(tr("取消", "Cancel"), action: cancel).keyboardShortcut(.cancelAction).disabled(saving)
+            if pendingLink {
+                Button(tr("读取订阅", "Read Subscription"), action: readLink)
+                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .disabled(busy || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } else if !rows.isEmpty {
+                Button(tr("导入所选套餐", "Import Selected"), action: save)
+                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .disabled(busy || selected.isEmpty || selections.count != selected.count ||
+                              selected.contains { reasonToSkip($0) != nil || validation($0) != nil })
+            }
+        }.padding(.horizontal, 20).padding(.vertical, 13)
+    }
+
+    private func cancel() {
+        input = ""
+        model.cancelImport = nil
+        guard !saving else { return }
+        task?.cancel()
+        finish()
+    }
+
+    private func run(_ operation: @escaping @MainActor () async throws -> Void) {
+        guard !busy else { return }
+        error = nil
+        task = Task {
+            defer { task = nil; saving = false }
+            do {
+                try Task.checkCancellation()
+                try await operation()
+            } catch {
+                guard !Task.isCancelled else { return }
+                // Never present network diagnostics that could contain the URL.
+                self.error = ImportDraft.message(for: error)
+            }
+        }
+    }
+
+    private func populate(_ sources: [ImportCandidate]) {
+        rows = sources.map { source in
+            var row = ImportDraft(source)
+            if reasonToSkip(row) != nil { row.selected = false }
+            return row
+        }
+    }
+
+    private func scan() {
+        run {
+            let sources = try await model.onDiscover()
+            try Task.checkCancellation()
+            populate(sources)
+        }
+    }
+
+    private func readLink() {
+        let url = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        input = ""
+        run {
+            let sources = try await model.onReadLink(url)
+            try Task.checkCancellation()
+            guard !sources.isEmpty else { throw ImportError.mismatch }
+            populate(sources)
+        }
+    }
+
+    private func fetch() {
+        let ids = toRead
+        run {
+            let updates = try await model.onReadUsage(ids)
+            try Task.checkCancellation()
+            for i in rows.indices where ids.contains(rows[i].id) {
+                if let update = updates.first(where: { $0.id == rows[i].id }) {
+                    rows[i].apply(update)
+                } else {
+                    rows[i].failed = true
+                }
+            }
+        }
+    }
+
+    private func save() {
+        let batch = selections
+        saving = true
+        run {
+            try await model.onImport(batch)
+            if !Task.isCancelled { finish() }
+        }
+    }
+}
+
+private struct ImportAmountField: View {
+    let title: String
+    let unit: VolumeUnit
+    @Binding var exact: String
+    @FocusState private var editing: Bool
+
+    var body: some View {
+        TextField(title, text: Binding(
+            get: { editing ? exact : ImportDraft.display(exact, in: unit) },
+            set: { exact = $0 }
+        ))
+        .focused($editing)
+        .monospacedDigit()
+        .multilineTextAlignment(.trailing)
+        .help(exact.isEmpty ? title : exact + " " + unit.rawValue)
+    }
+}

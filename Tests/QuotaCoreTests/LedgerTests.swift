@@ -1,0 +1,377 @@
+import Foundation
+import XCTest
+@testable import QuotaCore
+
+final class LedgerTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_705_320_000) // 2024-01-15 12:00 UTC
+
+    private func makePlan(_ name: String = "North", day: Int = 1, cap: Int64 = 1_000) -> Plan {
+        var plan = Plan()
+        plan.name = name
+        plan.prefixes = [name]
+        plan.day = day
+        plan.quota = cap
+        plan.timeZone = "UTC"
+        return plan
+    }
+
+    private func sample(_ seconds: TimeInterval, _ values: [String: Int64]) -> Sample {
+        let nodes = [
+            Node(id: "n", name: "North [A]", groups: ["mix": "Combined", "a": "Primary"]),
+            Node(id: "s", name: "South [A]"),
+            Node(id: "d", name: "DIRECT"),
+            Node(id: "u", name: "Other")
+        ]
+        let counters = values.map { key, value in
+            let nodeID = ["south": "s", "direct": "d", "other": "u"][key] ?? "n"
+            return (key, Counter(nodeID: nodeID, total: value))
+        }
+        return Sample(date: now.addingTimeInterval(seconds), nodes: nodes, counters: Dictionary(uniqueKeysWithValues: counters))
+    }
+
+    func testOwnershipDeduplicationConflictsAndExplicitSelection() throws {
+        var a = makePlan()
+        a.groupIDs = ["mix", "a"]
+        a.nodeIDs = ["d"]
+        let nodes = sample(0, [:]).nodes
+        var b = makePlan("South")
+        var ownership = Ownership(plans: [a, b], nodes: nodes + nodes)
+        XCTAssertEqual(ownership.owners, ["n": a.id, "s": b.id])
+        XCTAssertTrue(ownership.conflicts.isEmpty)
+        XCTAssertEqual(ownership.unmatched, ["u"])
+        b.groupIDs = ["mix"]
+        ownership = Ownership(plans: [a, b], nodes: nodes)
+        XCTAssertEqual(ownership.conflicts, ["n"])
+        XCTAssertNil(ownership.owners["n"])
+        b.nodeIDs = ["n"]
+        XCTAssertEqual(Ownership(plans: [a, b], nodes: nodes).owners["n"], b.id)
+        a.nodeIDs.insert("n")
+        XCTAssertEqual(Ownership(plans: [a, b], nodes: nodes).conflicts, ["n"])
+    }
+
+    func testBuiltInAndMisleadingNodeLabels() {
+        var plan = makePlan()
+        plan.nodeIDs = ["system", "reject", "ambiguous"]
+        let candidates = [
+            Node(id: "system", name: "SYSTEM"),
+            Node(id: "reject", name: "REJECT-DROP"),
+            Node(id: "ambiguous", name: "North"),
+            Node(id: "ambiguous", name: "South")
+        ]
+        let match = Ownership(plans: [plan], nodes: candidates)
+        XCTAssertTrue(match.owners.isEmpty)
+        XCTAssertEqual(match.conflicts, ["ambiguous"])
+    }
+
+    func testConflictsNeverCountAndOtherNodesKeepAdvancing() throws {
+        var ledger = Ledger()
+        var a = makePlan()
+        var b = makePlan("South")
+        a.groupIDs.insert("mix")
+        b.groupIDs.insert("mix")
+        let initial = sample(0, ["in": 1, "south": 1, "direct": 1, "other": 1])
+        try ledger.save(a, used: 10, sample: initial, now: now)
+        try ledger.save(b, used: 20, sample: initial, now: now)
+        _ = try ledger.ingest(sample(20, ["in": 40, "south": 6, "direct": 70, "other": 50]))
+        XCTAssertEqual(ledger.accounts[a.id]?.used, 10)
+        XCTAssertEqual(ledger.accounts[b.id]?.used, 25)
+    }
+
+    func testConflictsSuppressRemindersOnlyForInvolvedPlans() throws {
+        var rules = Reminders()
+        rules.enabled = true
+        var ledger = Ledger()
+        let a = makePlan(cap: 100)
+        var b = makePlan("South", cap: 100)
+        b.groupIDs.insert("mix")
+        let c = makePlan("Other", cap: 100)
+        for plan in [a, b, c] {
+            try ledger.save(plan, used: 10, sample: sample(0, ["in": 10, "south": 10, "other": 10]), now: now)
+        }
+        let notices = try ledger.ingest(sample(10, ["in": 100, "south": 100, "other": 100]), reminders: rules)
+        XCTAssertEqual(notices, [Notice(planID: c.id, kind: .empty)])
+        XCTAssertEqual(ledger.accounts[b.id]?.used, 100)
+        XCTAssertEqual(ledger.accounts[b.id]?.uncertain, true)
+        XCTAssertEqual(ledger.accounts[c.id]?.uncertain, false)
+    }
+
+    func testReassigningSettlesOldRuleBeforeChangingOwner() throws {
+        var ledger = Ledger()
+        let a = makePlan()
+        var b = makePlan("South")
+        try ledger.save(a, used: 10, sample: sample(0, ["in": 100]), now: now)
+        try ledger.save(b, used: 20, sample: sample(0, ["in": 100]), now: now)
+        b.nodeIDs.insert("n")
+        XCTAssertThrowsError(try ledger.save(b, used: nil, sample: nil, now: now))
+        try ledger.save(b, used: nil, sample: sample(10, ["in": 130]), now: now.addingTimeInterval(10))
+        _ = try ledger.ingest(sample(20, ["in": 140]))
+        XCTAssertEqual(ledger.accounts[a.id]?.used, 40)
+        XCTAssertEqual(ledger.accounts[b.id]?.used, 30)
+        ledger.remove(b.id)
+        XCTAssertEqual(ledger.accounts[a.id]?.used, 40)
+        try ledger.validate()
+    }
+
+    func testQuotaEditsKeepAdvancingCappedBaseline() throws {
+        var plan = makePlan(cap: 100)
+        var ledger = Ledger()
+        try ledger.save(plan, used: 95, sample: sample(0, ["in": 100]), now: now)
+        _ = try ledger.ingest(sample(1, ["in": 120]))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 100)
+        plan.quota = 150
+        try ledger.save(plan, used: nil, sample: sample(2, ["in": 136]), now: now.addingTimeInterval(2))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 100)
+        _ = try ledger.ingest(sample(3, ["in": 139]))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 103)
+        for (index, quota) in [Int64(90), 150].enumerated() {
+            plan.quota = quota
+            let time = TimeInterval(index + 4)
+            try ledger.save(plan, used: nil, sample: sample(time, ["in": 139]), now: now.addingTimeInterval(time))
+            XCTAssertEqual(ledger.accounts[plan.id]?.used, 90)
+        }
+    }
+
+    func testChangingQuotaRequiresSnapshotOnlyWhenCalibrated() throws {
+        var plan = makePlan(cap: 80)
+        var ledger = Ledger()
+        try ledger.save(plan, used: nil, sample: nil, now: now)
+        plan.quota = 100
+        try ledger.save(plan, used: nil, sample: nil, now: now)
+        try ledger.save(plan, used: 95, sample: sample(0, ["in": 70]), now: now)
+        plan.quota = 150
+        XCTAssertThrowsError(try ledger.save(plan, used: nil, sample: nil, now: now)) { error in
+            XCTAssertEqual(error as? LedgerError, .sampleRequired)
+        }
+        XCTAssertEqual(ledger.plans.first?.quota, 100)
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 95)
+        try ledger.save(plan, used: nil, sample: sample(1, ["in": 100]), now: now.addingTimeInterval(1))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 100)
+        _ = try ledger.ingest(sample(2, ["in": 103]))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 103)
+    }
+
+    func testEditingOnePlanOnlySilencesThatPlansReminders() throws {
+        var rules = Reminders()
+        rules.enabled = true
+        rules.fast = false
+        for calibrating in [true, false] {
+            var ledger = Ledger()
+            var a = makePlan(cap: 100)
+            let b = makePlan("South", cap: 100)
+            for plan in [a, b] {
+                try ledger.save(plan, used: 80, sample: sample(0, ["in": 0, "south": 0]), now: now)
+            }
+            // Both cross the old threshold while editing A. B must notify once.
+            if !calibrating { a.quota = 120 }
+            let events = try ledger.save(a, used: calibrating ? 80 : nil,
+                                         sample: sample(1, ["in": 10, "south": 10]),
+                                         now: now.addingTimeInterval(1), reminders: rules)
+            XCTAssertEqual(events, [Notice(planID: b.id, kind: .low)])
+            XCTAssertEqual(ledger.accounts[b.id]?.used, 90)
+            // Returning both to the safe range and crossing again must alert only A.
+            try ledger.save(b, used: 80, sample: sample(2, ["in": 10, "south": 10]),
+                            now: now.addingTimeInterval(2), reminders: rules)
+            let next = try ledger.ingest(sample(3, ["in": 28, "south": 20]), reminders: rules)
+            XCTAssertEqual(next, [Notice(planID: a.id, kind: .low)])
+        }
+    }
+
+    func testOfflineAndLiveResetsAreIndependent() throws {
+        let north = makePlan(day: 16)
+        let south = makePlan("South")
+        let pending = makePlan("Other", day: 16)
+        var ledger = Ledger()
+        let initial = sample(0, ["in": 100, "south": 100])
+        try ledger.save(north, used: 40, sample: initial, now: now)
+        try ledger.save(south, used: 50, sample: initial, now: now)
+        try ledger.save(pending, used: nil, sample: nil, now: now)
+        var live = ledger
+        _ = try live.ingest(sample(43_200, ["in": 155, "south": 160]), boundary: true)
+        XCTAssertEqual(live.accounts[north.id]?.used, 0)
+        XCTAssertEqual(live.accounts[north.id]?.calibrated, true)
+        XCTAssertEqual(live.accounts[pending.id]?.calibrated, false)
+        XCTAssertEqual(live.accounts[south.id]?.used, 110)
+        _ = try live.ingest(sample(0, ["in": 110, "south": 110]))
+        _ = try live.ingest(sample(43_205, ["in": 160, "south": 180]))
+        XCTAssertEqual(live.accounts[north.id]?.used, 5)
+        XCTAssertEqual(live.accounts[south.id]?.used, 130)
+        _ = try ledger.ingest(sample(54_000, ["in": 200, "south": 180]))
+        XCTAssertEqual(ledger.accounts[north.id]?.calibrated, false)
+        XCTAssertEqual(ledger.accounts[north.id]?.uncertain, true)
+        XCTAssertEqual(ledger.accounts[south.id]?.used, 130)
+        _ = try ledger.ingest(sample(43_200 + 31 * 86_400, ["in": 300]), boundary: true)
+        XCTAssertEqual(ledger.accounts[north.id]?.calibrated, true)
+        XCTAssertEqual(ledger.accounts[pending.id]?.calibrated, false)
+        XCTAssertEqual(ledger.accounts[south.id]?.calibrated, false)
+    }
+
+    func testBoundaryTimerCannotMaskAnEarlierMissedReset() throws {
+        let first = makePlan(day: 16)
+        var second = makePlan("South", day: 16)
+        second.minute = 1
+        var ledger = Ledger()
+        for plan in [first, second] {
+            try ledger.save(plan, used: 30, sample: sample(0, [:]), now: now)
+        }
+        _ = try ledger.ingest(sample(43_260, [:]), boundary: true)
+        XCTAssertEqual(ledger.accounts[first.id]?.calibrated, false)
+        XCTAssertEqual(ledger.accounts[first.id]?.uncertain, true)
+        XCTAssertEqual(ledger.accounts[second.id]?.calibrated, true)
+    }
+
+    func testEditingResetChangesOnlyWhenCycleWouldChange() throws {
+        var ledger = Ledger()
+        var plan = makePlan()
+        try ledger.save(plan, used: 15, sample: sample(0, [:]), now: now)
+        plan.unit = .gb
+        plan.name = "New label"
+        try ledger.save(plan, used: nil, sample: nil, now: now)
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 15)
+        plan.day = 9
+        try ledger.save(plan, used: nil, sample: nil, now: now)
+        XCTAssertEqual(ledger.accounts[plan.id]?.calibrated, false)
+        XCTAssertEqual(ledger.accounts[plan.id]?.cycle, Cycle(plan: plan, at: now))
+    }
+
+    func testThresholdsCrossOnceAndSurviveRestart() throws {
+        var rules = Reminders()
+        rules.enabled = true
+        var ledger = Ledger()
+        let plan = makePlan(cap: 100)
+        try ledger.save(plan, used: 0, sample: sample(0, ["in": 0]), now: now)
+        XCTAssertEqual(try ledger.ingest(sample(1, ["in": 70]), reminders: rules).map(\.kind), [.fast])
+        XCTAssertEqual(try ledger.ingest(sample(2, ["in": 90]), reminders: rules).map(\.kind), [.low])
+        XCTAssertEqual(try ledger.ingest(sample(3, ["in": 100]), reminders: rules).map(\.kind), [.empty])
+        var loaded = try JSONDecoder().decode(Ledger.self, from: JSONEncoder().encode(ledger))
+        try loaded.save(plan, used: 0, sample: sample(4, ["in": 100]), now: now.addingTimeInterval(4))
+        XCTAssertTrue(try loaded.ingest(sample(5, ["in": 200]), reminders: rules).isEmpty)
+        var fresh = Ledger()
+        try fresh.save(plan, used: 0, sample: sample(0, ["in": 0]), now: now)
+        XCTAssertEqual(try fresh.ingest(sample(1, ["in": 120]), reminders: rules).map(\.kind), [.empty])
+    }
+
+    func testUnreliableSamplesDoNotNotify() throws {
+        let plan = makePlan(cap: 100)
+        var rules = Reminders()
+        rules.enabled = true
+        var ledger = Ledger()
+        try ledger.save(plan, used: 80, sample: sample(0, ["in": 40, "out": 1]), now: now)
+        XCTAssertThrowsError(try ledger.ingest(sample(1, ["in": -1]), reminders: rules))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 80)
+        XCTAssertTrue(try ledger.ingest(sample(2, ["in": 2, "out": 20]), reminders: rules).isEmpty)
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 99)
+        XCTAssertEqual(ledger.accounts[plan.id]?.uncertain, true)
+    }
+
+    func testExactlyTenPercentagePointsTriggersFastReminder() throws {
+        let plan = makePlan(cap: 100)
+        let cycle = Cycle(plan: plan, at: now)
+        let finish = cycle.start.addingTimeInterval(cycle.end.timeIntervalSince(cycle.start) * 0.4)
+        let delta = finish.timeIntervalSince(now)
+        var ledger = Ledger()
+        var rules = Reminders()
+        rules.enabled = true
+        try ledger.save(plan, used: 0, sample: sample(delta - 1, ["out": 0]), now: finish)
+        let notices = try ledger.ingest(sample(delta, ["out": 50]), reminders: rules)
+        XCTAssertEqual(notices.map(\.kind), [.fast])
+    }
+
+    func testDisappearingKeyNeverDeductsOrReplaysHistory() throws {
+        let plan = makePlan()
+        var ledger = Ledger()
+        try ledger.save(plan, used: 300, sample: sample(0, ["in": 1, "out": 40]), now: now)
+        _ = try ledger.ingest(sample(1, ["in": 2]))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 301)
+        _ = try ledger.ingest(sample(2, ["in": 4, "out": 640]))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 303)
+        _ = try ledger.ingest(sample(3, ["in": 5, "out": 641]))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 305)
+        XCTAssertEqual(ledger.accounts[plan.id]?.uncertain, true)
+    }
+
+    func testInvalidAndStaleEditsAreTransactional() throws {
+        let plan = makePlan(day: 18)
+        var ledger = Ledger()
+        try ledger.save(plan, used: 300, sample: sample(0, ["in": 4]), now: now)
+        for change in [0, 32] {
+            var bad = plan
+            bad.day = change
+            XCTAssertThrowsError(try ledger.save(bad, used: nil, sample: sample(1, ["in": 11]), now: now))
+        }
+        XCTAssertThrowsError(try ledger.save(plan, used: 1, sample: sample(-1, ["in": 1]), now: now))
+        XCTAssertThrowsError(try ledger.save(plan, used: 1, sample: sample(1, ["in": -1]), now: now))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 300)
+        XCTAssertEqual(ledger.accounts[plan.id]?.sampledAt, now)
+        _ = try ledger.ingest(sample(2, ["in": 6]))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 302)
+    }
+
+    func testEmptySnapshotIsNotAnAbsentSnapshot() throws {
+        let plan = makePlan()
+        var ledger = Ledger()
+        try ledger.save(plan, used: nil, sample: nil, now: now)
+        XCTAssertEqual(ledger.accounts[plan.id]?.calibrated, false)
+        XCTAssertThrowsError(try ledger.save(plan, used: 40, sample: nil, now: now))
+        XCTAssertEqual(ledger.accounts[plan.id]?.calibrated, false)
+        try ledger.save(plan, used: 40, sample: sample(0, [:]), now: now)
+        XCTAssertEqual(ledger.accounts[plan.id]?.calibrated, true)
+        _ = try ledger.ingest(sample(5, ["in": 1_000]))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 40)
+        XCTAssertEqual(ledger.accounts[plan.id]?.uncertain, true)
+        _ = try ledger.ingest(sample(6, ["in": 1_001]))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 41)
+    }
+
+    func testDuplicateAndLateSnapshotsDoNotUndoCalibration() throws {
+        let plan = makePlan()
+        var ledger = Ledger()
+        try ledger.save(plan, used: 400, sample: sample(0, ["in": 1_000]), now: now)
+        _ = try ledger.ingest(sample(-1, ["in": 980]))
+        _ = try ledger.ingest(sample(1, ["in": 1_025]))
+        _ = try ledger.ingest(sample(1, ["in": 1_025]))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 425)
+        XCTAssertEqual(ledger.accounts[plan.id]?.uncertain, false)
+        XCTAssertThrowsError(try ledger.save(plan, used: -1, sample: sample(2, [:]), now: now))
+        XCTAssertThrowsError(try ledger.save(plan, used: 1_001, sample: sample(2, [:]), now: now))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 425)
+    }
+
+    func testDirectionalDeltasAndCounterRollbackAreIndependent() throws {
+        let plan = makePlan()
+        var ledger = Ledger()
+        try ledger.save(plan, used: 0, sample: sample(0, ["in": 100, "out": 40]), now: now)
+        _ = try ledger.ingest(sample(10, ["in": 130, "out": 45]))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 35)
+        _ = try ledger.ingest(sample(20, ["in": 2, "out": 52]))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 42)
+        XCTAssertEqual(ledger.accounts[plan.id]?.uncertain, true)
+        _ = try ledger.ingest(sample(30, ["in": 5, "out": 53]))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 46)
+        try ledger.save(plan, used: 47, sample: sample(30, ["in": 5, "out": 53]), now: now.addingTimeInterval(30))
+        XCTAssertEqual(ledger.accounts[plan.id]?.uncertain, false)
+    }
+
+    func testOverflowSafeClamping() throws {
+        let plan = makePlan(cap: Int64.max)
+        var ledger = Ledger()
+        try ledger.save(plan, used: Int64.max - 1, sample: sample(0, ["in": 0, "out": 0]), now: now)
+        _ = try ledger.ingest(sample(1, ["in": Int64.max, "out": Int64.max]))
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, Int64.max)
+    }
+
+    func testStateRoundTripPreservesDeltasAndDeletingOnlyOneAccount() throws {
+        let plan = makePlan()
+        var ledger = Ledger()
+        try ledger.save(plan, used: 240, sample: sample(0, ["in": 100]), now: now)
+        var loaded = try JSONDecoder().decode(Ledger.self, from: JSONEncoder().encode(ledger))
+        try loaded.validate()
+        _ = try loaded.ingest(sample(30, ["in": 160]))
+        XCTAssertEqual(loaded.accounts[plan.id]?.used, 300)
+        loaded.remove(plan.id)
+        XCTAssertTrue(loaded.plans.isEmpty)
+        XCTAssertTrue(loaded.accounts.isEmpty)
+        try loaded.validate()
+        ledger.plans.append(plan)
+        XCTAssertThrowsError(try ledger.validate())
+    }
+}

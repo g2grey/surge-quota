@@ -1,0 +1,91 @@
+import Foundation
+import QuotaCore
+
+/// Transient import data. Never evaluate directives or fetch resources referenced by a profile.
+struct SubscriptionPayload: Sendable {
+    let names: Set<String>
+    let title: String?
+    let quota: Int64?
+    let used: Int64?
+    let overLimit: Bool
+
+    init(body: Data, userInfo: String?, title: String?) throws {
+        guard let text = String(data: body, encoding: .utf8) else { throw SurgeError.incompatible }
+        let names = Self.proxyNames(text)
+        guard !names.isEmpty else { throw SurgeError.incompatible }
+        self.names = names
+        self.title = Self.suggestion(title).flatMap { names.contains($0) ? nil : $0 }
+        let values = Self.byteCounts(userInfo)
+        quota = values["total"].flatMap { $0 > 0 ? $0 : nil }
+        if let quota, let upload = values["upload"], let download = values["download"] {
+            // Compare before adding so even two very large valid counters cannot overflow.
+            overLimit = upload > quota || download > quota - upload
+            used = overLimit ? quota : upload + download
+        } else {
+            overLimit = false
+            used = nil
+        }
+    }
+
+    private static let protocols: Set<String> = [
+        "http", "https", "http2", "socks5", "socks5-tls", "ss", "snell", "vmess", "vless",
+        "trojan", "hysteria2", "tuic", "tuic-v5", "wireguard", "ssh", "anytls", "tailscale", "external"
+    ]
+
+    private static func proxyNames(_ text: String) -> Set<String> {
+        var names = Set<String>()
+        var section: String?
+        let padding = CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\u{feff}"))
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: padding)
+            guard !line.isEmpty, !line.hasPrefix("#"), !line.hasPrefix("//"), !line.hasPrefix(";") else { continue }
+            if line.hasPrefix("<") { return [] }
+            if line.hasPrefix("["), line.hasSuffix("]"), !line.contains("=") {
+                // A standalone list has no sections. Once sections appear, ignore everything outside [Proxy].
+                if section == nil { names.removeAll() }
+                section = line.lowercased()
+                continue
+            }
+            guard section == nil || section == "[proxy]", let equal = line.firstIndex(of: "=") else { continue }
+            let name = line[..<equal].trimmingCharacters(in: .whitespaces)
+            let rhs = line[line.index(after: equal)...]
+            guard let comma = rhs.firstIndex(of: ","),
+                  protocols.contains(rhs[..<comma].trimmingCharacters(in: .whitespaces).lowercased()),
+                  !rhs[rhs.index(after: comma)...].trimmingCharacters(in: .whitespaces).isEmpty,
+                  !Ownership.isBuiltIn(name), !name.contains("://") else { continue }
+            names.insert(name)
+        }
+        return names
+    }
+
+    private static func byteCounts(_ header: String?) -> [String: Int64] {
+        guard let header, header.utf8.count <= 4096 else { return [:] }
+        var seen = Set<String>()
+        var values = [String: Int64]()
+        for part in header.split(separator: ";") {
+            let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let key = pair[0].trimmingCharacters(in: .whitespaces).lowercased()
+            guard ["total", "upload", "download"].contains(key) else { continue }
+            guard seen.insert(key).inserted, pair.count == 2 else {
+                values.removeValue(forKey: key)
+                continue
+            }
+            let value = pair[1].trimmingCharacters(in: .whitespaces)
+            if value.utf8.allSatisfy({ (48...57).contains($0) }) { values[key] = Int64(value) }
+        }
+        return values
+    }
+
+    private static func suggestion(_ header: String?) -> String? {
+        guard var value = header, value.utf8.count <= 512 else { return nil }
+        if value.lowercased().hasPrefix("base64:") {
+            guard let data = Data(base64Encoded: String(value.dropFirst(7))),
+                  let text = String(data: data, encoding: .utf8) else { return nil }
+            value = text
+        }
+        let name = value.trimmingCharacters(in: .whitespaces)
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " _-()（）·"))
+        guard !name.isEmpty, name.count <= 48, name.unicodeScalars.allSatisfy(allowed.contains) else { return nil }
+        return name
+    }
+}

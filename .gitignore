@@ -1,0 +1,31 @@
+.DS_Store
+.build/
+.swiftpm/
+.build-*/
+DerivedData/
+dist/
+*.app/
+*.dmg
+*.zip
+*.log
+*.xcuserstate
+xcuserdata/
+.env
+.env.*
+
+# Signing identities and provisioning
+*.p12
+*.pfx
+*.p8
+*.pem
+*.key
+*.cer
+*.mobileprovision
+*.provisionprofile
+
+# Local state and private test inputs
+state.json
+.instance
+.out-????????-????-????-????-????????????
+*.local.conf
+/.local/

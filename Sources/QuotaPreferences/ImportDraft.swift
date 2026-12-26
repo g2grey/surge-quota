@@ -1,0 +1,92 @@
+import Foundation
+import QuotaCore
+
+/// Editable fields are intentionally separate from the link and any response body.
+struct ImportDraft: Identifiable {
+    let id: String
+    let matched: Int
+    let canFetch: Bool
+    var draft: PlanDraft
+    var day = 0
+    var selected: Bool
+    var failed = false
+    var fetched = false
+    var needsNodeReview: Bool { !draft.plan.nodeIDs.isEmpty }
+
+    init(_ source: ImportCandidate) {
+        id = source.id
+        matched = source.matched
+        canFetch = source.canFetch
+        // Only a verified subscription group can be preselected.
+        selected = source.matched > 0 && source.plan.nodeIDs.isEmpty
+        draft = PlanDraft(source.plan)
+        if source.failed || source.used != nil || source.plan.quota > 0 { apply(source) }
+    }
+
+    /// Preserve corrections, including a manually entered zero. Never apply by array position.
+    mutating func apply(_ source: ImportCandidate) {
+        guard source.id == id else { return }
+        failed = source.failed
+        guard !failed else { return }
+        fetched = true
+        let unit = draft.plan.unit
+        if draft.limit.isEmpty, source.plan.quota > 0 {
+            draft.limit = Amount.text(source.plan.quota, factor: unit.bytes)
+        }
+        if draft.reading.isEmpty, let used = source.used, used >= 0 {
+            let capped = source.plan.quota > 0 ? min(used, source.plan.quota) : used
+            draft.reading = Amount.text(capped, factor: unit.bytes)
+        }
+    }
+
+    var exhausted: Bool {
+        draft.value.quota > 0 && draft.used == draft.value.quota
+    }
+
+    var selection: ImportSelection? {
+        guard selected, matched > 0, (1...31).contains(day), draft.validationError == nil else { return nil }
+        var plan = draft.value
+        plan.day = day
+        return ImportSelection(plan: plan, used: draft.used, sourceID: id, confirmedNameMatch: needsNodeReview)
+    }
+
+    /// Manual selections take priority in normal metering. During import any overlap,
+    /// including a manual override of another plan's group, requires user intervention.
+    func overlaps(_ plans: [Plan], nodes: [Node]) -> Bool {
+        let p = draft.plan
+        guard !plans.isEmpty else { return false }
+        if plans.contains(where: { other in
+            !p.groupIDs.isDisjoint(with: other.groupIDs) || !p.nodeIDs.isDisjoint(with: other.nodeIDs)
+        }) { return true }
+        let previous = Ownership(plans: plans, nodes: nodes)
+        let current = Ownership(plans: [p], nodes: nodes)
+        return current.owners.keys.contains { previous.owners[$0] != nil || previous.conflicts.contains($0) }
+    }
+
+    /// Round for display only. Editing and unit conversion still use the underlying byte-accurate text.
+    static func display(_ exact: String, in unit: VolumeUnit) -> String {
+        guard let bytes = Amount.bytes(exact, factor: unit.bytes) else { return exact }
+        let label = Amount.text(bytes, factor: unit.bytes, places: 2)
+        return bytes > 0 && label == "0" ? "<0.01" : label
+    }
+
+    static func message(for error: Error) -> String {
+        switch error as? ImportError {
+        case .invalidLink:
+            return tr("请输入有效的 HTTPS 订阅链接。", "Enter a valid HTTPS subscription URL.")
+        case .mismatch:
+            return tr("无法可靠匹配本机节点。请核对当前配置或手动添加。",
+                      "No reliable local match. Check the active profile or add manually.")
+        case .changedSource:
+            return tr("订阅来源已变更，请返回并重新扫描。", "The subscription source changed. Go back and scan again.")
+        case .conflict:
+            return tr("节点归属有冲突，请核对已选和已有套餐。", "Overlapping proxies. Review selected and existing plans.")
+        case .unavailable:
+            return tr("无法读取订阅，请检查链接、网络或服务商的访问限制。",
+                      "Cannot read subscription. Check the link, network or provider restrictions.")
+        case nil:
+            return tr("操作失败，请检查 Surge 连接、节点归属和存储权限。",
+                      "Check the Surge connection, proxy matches and disk access.")
+        }
+    }
+}

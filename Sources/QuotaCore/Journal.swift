@@ -1,0 +1,88 @@
+import Foundation
+
+public struct Snapshot: Sendable {
+    public let state: AppState
+    public let revision: Int
+    public let notices: [Notice]
+}
+
+public enum Edit: Sendable {
+    case save(Plan, Int64?, Sample?)
+    case addPlans([ImportSelection], Sample)
+    case delete(UUID)
+    case order([UUID])
+    case options(Options)
+}
+
+/// All disk IO and read-modify-write operations are run serially off the UI actor.
+/// Callers obtain a revision before starting an async query; a committed edit
+/// invalidates every earlier query, even if that process exits successfully.
+public actor Journal {
+    private let file: StateFile
+    private var state: AppState
+    private var revision = 0
+    private var dirty = false
+    private var lastWrite = ContinuousClock.now
+
+    public init(file: StateFile) throws {
+        self.file = file
+        state = try file.load()
+    }
+
+    public func current() -> Snapshot {
+        Snapshot(state: state, revision: revision, notices: [])
+    }
+
+    public func edit(_ change: Edit, now: Date) throws -> Snapshot {
+        var next = state
+        var notices: [Notice] = []
+        switch change {
+        case let .save(plan, used, sample):
+            notices = try next.ledger.save(plan, used: used, sample: sample, now: now, reminders: state.options.reminders)
+        case let .addPlans(items, sample):
+            notices = try next.ledger.addPlans(items, sample: sample, now: now, reminders: state.options.reminders)
+        case let .delete(id):
+            next.ledger.remove(id)
+        case let .order(order):
+            let plans = next.ledger.plans
+            guard order.count == plans.count, Set(order) == Set(plans.map(\.id)) else {
+                throw StorageError.invalid
+            }
+            next.ledger.plans = order.compactMap { id in plans.first { $0.id == id } }
+        case let .options(options):
+            next.options = options
+        }
+        try persist(next)
+        state = next
+        revision += 1
+        return Snapshot(state: state, revision: revision, notices: notices)
+    }
+
+    public func record(_ sample: Sample, revision expected: Int, boundary: Bool) throws -> Snapshot? {
+        guard revision == expected, !Task.isCancelled else { return nil }
+        var next = state
+        let events = try next.ledger.ingest(sample, boundary: boundary, reminders: state.options.reminders)
+        let rolled = state.ledger.accounts.contains { id, account in next.ledger.accounts[id]?.cycle != account.cycle }
+        if !next.ledger.plans.isEmpty {
+            if rolled || !events.isEmpty || lastWrite.duration(to: .now) >= .seconds(60) {
+                try persist(next)
+            } else {
+                dirty = true
+            }
+        }
+        state = next
+        revision += 1
+        return Snapshot(state: state, revision: revision, notices: events)
+    }
+
+    public func flush() throws {
+        if dirty { try persist(state) }
+    }
+
+    private func persist(_ next: AppState) throws {
+        do { try file.save(next) }
+        catch { throw StorageError.writeFailed }
+        lastWrite = .now
+        dirty = false
+    }
+}
