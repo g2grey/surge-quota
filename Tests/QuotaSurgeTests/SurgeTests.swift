@@ -181,14 +181,15 @@ private let traffic = """
     for cancel in [true, false] {
         let f = try Fixture("""
         trap '' TERM
-        echo "$$" > "$0.pid"
+        echo "$$" > "$0.partial"
+        mv "$0.partial" "$0.pid"
         exec /bin/sleep 10
         """)
         defer { try? f.cleanup() }
-        let client = SurgeClient(executable: f.executable, timeout: cancel ? 6 : 0.35)
+        let client = SurgeClient(executable: f.executable, timeout: cancel ? 6 : 1.5)
         let task = Task { try await client.watch { _ in } }
         let file = f.executable.appendingPathExtension("pid")
-        for _ in 0..<100 where !FileManager.default.fileExists(atPath: file.path) {
+        for _ in 0..<400 where !FileManager.default.fileExists(atPath: file.path) {
             try await Task.sleep(for: .milliseconds(10))
         }
         if cancel {
@@ -246,4 +247,23 @@ private let traffic = """
     defer { try? f.cleanup() }
     let client = SurgeClient(executable: f.executable, timeout: 0.25)
     await #expect(throws: SurgeError.timeout) { try await client.speeds() }
+}
+
+@Test func cancellationWakesIdleLongRunningWatch() async throws {
+    let f = try Fixture("""
+    echo '{"connector":{}}'
+    exec /bin/sleep 8
+    """)
+    defer { try? f.cleanup() }
+    let (started, sink) = AsyncStream<Void>.makeStream()
+    let task = Task {
+        defer { sink.finish() }
+        try await SurgeClient(executable: f.executable).watch { _ in sink.yield(()) }
+    }
+    for await _ in started { break }
+    try await Task.sleep(for: .milliseconds(100))
+    let start = ContinuousClock.now
+    task.cancel()
+    await #expect(throws: CancellationError.self) { try await task.value }
+    #expect(start.duration(to: .now) < .seconds(2))
 }

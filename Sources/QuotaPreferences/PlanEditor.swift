@@ -4,24 +4,28 @@ import QuotaCore
 struct PlanEditor: View {
     enum Page { case details, matching, usage }
     enum Prompt: Identifiable {
-        case discard, confirm(String), error(String)
+        case discard, confirm(String, Bool), providerZero, error(String)
         var id: String { String(describing: self) }
     }
 
     @ObservedObject var model: PreferencesModel
+    let session: EditorSession
     let original: Plan
-    let isNew: Bool
+    let stamp: EditStamp?
+    var isNew: Bool { stamp == nil }
     let finish: @MainActor () -> Void
     @State private var draft: PlanDraft
     @State private var page: Page
     @State private var prompt: Prompt?
     @State private var saving = false
+    @StateObject private var provider = ProviderSession()
 
-    init(model: PreferencesModel, plan: Plan, isNew: Bool, calibrating: Bool,
+    init(model: PreferencesModel, session: EditorSession, plan: Plan, stamp: EditStamp?, calibrating: Bool,
          finish: @escaping @MainActor () -> Void) {
         self.model = model
+        self.session = session
         self.original = plan
-        self.isNew = isNew
+        self.stamp = stamp
         self.finish = finish
         _draft = State(initialValue: PlanDraft(plan))
         _page = State(initialValue: calibrating ? .usage : .details)
@@ -51,14 +55,28 @@ struct PlanEditor: View {
                 details
             case .matching:
                 NodePicker(model: model, draft: $draft)
+                    .onAppear { if model.editor === session, model.nodes.isEmpty { model.onRetry() } }
             case .usage:
                 calibration
             }
             Divider()
             footer
         }
-        .disabled(saving)
+        .disabled(saving || (provider.preview != nil && provider.task != nil))
         .alert(item: $prompt, content: alert)
+        .onAppear {
+            guard model.editor === session else { return }
+            session.cancelProvider = { [provider, weak model = model] in
+                guard let model else { return nil }
+                return provider.cancel(model)
+            }
+        }
+        .onChange(of: page) { _, page in
+            if model.editor === session, page != .usage { provider.cancel(model) }
+        }
+        .onChange(of: draft) { _, draft in
+            if model.editor === session, !draft.canCheckProvider(original) { provider.cancel(model) }
+        }
     }
 
     private var details: some View {
@@ -143,6 +161,12 @@ struct PlanEditor: View {
         let unit = plan.unit
         let old = model.usage[plan.id]
         return Form {
+            if let stamp, draft.canCheckProvider(original) {
+                providerSection(stamp)
+                    .onAppear {
+                        if model.editor === session { provider.resolve(model, id: original.id, stamp: stamp) }
+                    }
+            }
             Section(tr("本期读数", "Current cycle")) {
                 LabeledContent(tr("套餐", "Plan"), value: plan.name.isEmpty ? "—" : plan.name)
                 LabeledContent(tr("周期", "Period"), value: cycleText)
@@ -151,7 +175,7 @@ struct PlanEditor: View {
                 LabeledContent(changedCycle ? tr("原周期已用", "Previous cycle usage") : tr("校准前已用", "Previous usage"),
                                value: old.map { Amount.display($0, in: unit) } ?? tr("待校准", "Not calibrated"))
             }
-            Section(tr("按服务商当前读数校准", "Calibrate with your provider’s current reading")) {
+            Section(tr("手动校准", "Manual calibration")) {
                 Picker(tr("输入方式", "Enter"), selection: Binding(get: { draft.remaining }, set: { draft.setRemaining($0) })) {
                     Text(tr("已用量", "Used")).tag(false)
                     Text(tr("剩余量", "Remaining")).tag(true)
@@ -180,7 +204,63 @@ struct PlanEditor: View {
         .formStyle(.grouped)
     }
 
+    private func providerSection(_ stamp: EditStamp) -> some View {
+        let id = original.id
+        let unit = original.unit
+        return Section(tr("服务商核对", "Check with provider")) {
+            if provider.task != nil {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(provider.host == nil ? tr("正在本机查找来源…", "Looking up source locally…")
+                         : provider.preview == nil ? tr("正在读取用量…", "Fetching usage…") : tr("正在保存…", "Saving…"))
+                    Spacer()
+                    if provider.preview == nil {
+                        Button(tr("停止", "Stop")) { provider.cancel(model) }
+                    }
+                }
+            } else if let host = provider.host {
+                LabeledContent(tr("当前订阅来源", "Current source"), value: host)
+                if let preview = provider.preview {
+                    LabeledContent(tr("读取时间", "Fetched"), value: preview.date.formatted(date: .abbreviated, time: .standard))
+                    LabeledContent(tr("服务商已用", "Provider usage"), value: Amount.display(preview.used, in: unit))
+                    if let local = provider.previous {
+                        let delta = preview.used - local
+                        LabeledContent(tr("与读取时本机用量之差", "Difference from local reading"),
+                                       value: (delta > 0 ? "+" : delta < 0 ? "−" : "") + Amount.display(abs(delta), in: unit))
+                    }
+                    if preview.overLimit {
+                        hint(tr("服务商读数超过总额，将按额度耗尽处理。",
+                                "Usage exceeds the allowance. The balance will be zero."), warning: true)
+                    }
+                    hint(tr("服务商计费可能延迟。保存时会加上读取后确认的本机新增流量。",
+                            "Billing may lag. Verified local usage since this reading will be added when saved."))
+                    HStack {
+                        Button(tr("确认并校准", "Apply reading")) {
+                            if preview.used == 0 { prompt = .providerZero }
+                            else { provider.apply(model, id: id, finish: finish) }
+                        }.buttonStyle(.borderedProminent)
+                        Button(tr("放弃读数", "Discard reading")) { provider.cancel(model) }
+                    }
+                } else {
+                    HStack {
+                        hint(tr("请核对当前来源。点击后仅访问该订阅一次，不保存链接。",
+                                "Check this source first. Fetch contacts it once without saving the URL."))
+                        Spacer()
+                        Button(tr("读取用量", "Fetch usage")) { provider.read(model, id: id) }
+                    }
+                }
+            } else {
+                HStack {
+                    if let message = provider.message { hint(message, warning: true) }
+                    Spacer()
+                    Button(tr("重新核对来源", "Check source again")) { provider.resolve(model, id: id, stamp: stamp) }
+                }
+            }
+        }
+    }
+
     private var inputError: String? {
+        if isNew, draft.staleReading() { return PlanDraft.staleMessage }
         if let error = draft.validationError { return error }
         let names = Set(model.nodes.map(\.name))
         if draft.value.prefixes.contains(where: names.contains) {
@@ -213,8 +293,10 @@ struct PlanEditor: View {
                 .buttonStyle(.borderedProminent)
             } else {
                 Button(draft.used == nil ? tr("保存", "Save") : tr("保存并校准", "Save & Calibrate")) {
-                    let changes = warnings
-                    if changes.isEmpty { save() } else { prompt = .confirm(changes.joined(separator: "\n\n")) }
+                    let allowance = isNew ? nil : draft.allowanceWarning(previous: model.usage[original.id], changedCycle: changedCycle)
+                    let changes = warnings(allowance: allowance)
+                    if changes.isEmpty { save(allowTruncation: false) }
+                    else { prompt = .confirm(changes.joined(separator: "\n\n"), allowance != nil) }
                 }
                 .disabled(inputError != nil || (!isNew && draft == PlanDraft(original)))
                 .keyboardShortcut(.defaultAction)
@@ -238,14 +320,11 @@ struct PlanEditor: View {
         .font(.callout).foregroundStyle(.secondary)
     }
 
-    private var warnings: [String] {
+    private func warnings(allowance: String?) -> [String] {
         let plan = draft.value
         var lines: [String] = []
         if !isNew {
-            if plan.quota < (model.usage[plan.id] ?? 0) {
-                lines.append(tr("总额度低于本期已用量，超出部分将被截断。再次调高额度无法恢复原值。",
-                                "This allowance is below current usage. Any excess will be permanently discarded."))
-            }
+            if let allowance { lines.append(allowance) }
             if changedCycle, draft.used == nil {
                 lines.append(tr("重置规则改变了本期范围。保存后需要重新校准。", "This changes the billing period. Calibration will be required."))
             }
@@ -253,7 +332,7 @@ struct PlanEditor: View {
                 lines.append(tr("新归属仅影响此后的流量，不转移历史用量。", "New matches affect future traffic only. Past usage will not move."))
             }
         }
-        if let used = draft.used, used == 0, let previous = model.usage[plan.id], previous > 0 {
+        if draft.used == 0 {
             lines.append(tr("本期已用量将清零。", "Usage for this cycle will reset to zero."))
         }
         let match = MatchPreview(plan: plan, others: model.plans, nodes: model.nodes)
@@ -277,9 +356,13 @@ struct PlanEditor: View {
             return Alert(title: Text(tr("放弃未保存的更改？", "Discard unsaved changes?")),
                          primaryButton: .destructive(Text(tr("放弃", "Discard")), action: finish),
                          secondaryButton: .cancel(Text(tr("继续编辑", "Keep Editing"))))
-        case .confirm(let message):
+        case .confirm(let message, let allowTruncation):
             return Alert(title: Text(tr("保存「\(draft.value.name)」？", "Save “\(draft.value.name)”?")),
-                         message: Text(message), primaryButton: .default(Text(tr("保存", "Save")), action: save),
+                         message: Text(message), primaryButton: .default(Text(tr("保存", "Save"))) { save(allowTruncation: allowTruncation) },
+                         secondaryButton: .cancel(Text(tr("取消", "Cancel"))))
+        case .providerZero:
+            return Alert(title: Text(tr("服务商已用量为零，确认校准？", "Apply zero provider usage?")),
+                         primaryButton: .destructive(Text(tr("确认校准", "Apply"))) { provider.apply(model, id: original.id, finish: finish) },
                          secondaryButton: .cancel(Text(tr("取消", "Cancel"))))
         case .error(let message):
             return Alert(title: Text(tr("未保存", "Not saved")), message: Text(message),
@@ -287,15 +370,17 @@ struct PlanEditor: View {
         }
     }
 
-    private func save() {
-        guard !saving, inputError == nil else { return }
+    private func save(allowTruncation: Bool) {
+        guard !saving, model.editor === session else { return }
+        if let error = inputError { prompt = .error(error); return }
+        provider.cancel(model)
         saving = true
         let plan = draft.value
         let used = draft.used
         Task {
             defer { saving = false }
             do {
-                try await model.onSave(plan, used)
+                try await model.onSave(plan, used, stamp, allowTruncation)
                 finish()
             } catch {
                 prompt = .error(error.localizedDescription)

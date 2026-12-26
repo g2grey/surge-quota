@@ -3,6 +3,7 @@ import Foundation
 public struct Snapshot: Sendable {
     public let state: AppState
     public let revision: Int
+    public let editVersions: [UUID: Int]
     public let notices: [Notice]
 }
 
@@ -21,6 +22,7 @@ public actor Journal {
     private let file: StateFile
     private var state: AppState
     private var revision = 0
+    private var editVersions: [UUID: Int] = [:]
     private var dirty = false
     private var lastWrite = ContinuousClock.now
 
@@ -30,17 +32,30 @@ public actor Journal {
     }
 
     public func current() -> Snapshot {
-        Snapshot(state: state, revision: revision, notices: [])
+        Snapshot(state: state, revision: revision, editVersions: editVersions, notices: [])
     }
 
-    public func edit(_ change: Edit, now: Date) throws -> Snapshot {
+    public func edit(_ change: Edit, now: Date, stamp: EditStamp? = nil,
+                     boundary: Date? = nil, allowTruncation: Bool = false) throws -> Snapshot {
+        try Task.checkCancellation()
         var next = state
         var notices: [Notice] = []
         switch change {
         case let .save(plan, used, sample):
-            notices = try next.ledger.save(plan, used: used, sample: sample, now: now, reminders: state.options.reminders)
+            if let stamp {
+                guard let current = state.ledger.plans.first(where: { $0.id == plan.id }),
+                      stamp.matches(current, version: editVersions[plan.id, default: 0], now: now),
+                      used == nil || Cycle(plan: plan, at: stamp.openedAt) == Cycle(plan: plan, at: now)
+                else { throw LedgerError.staleEdit }
+            } else if state.ledger.accounts[plan.id] != nil {
+                throw LedgerError.staleEdit
+            }
+            notices = try next.ledger.save(plan, used: used, sample: sample, now: now,
+                                           reminders: state.options.reminders, boundary: boundary,
+                                           allowTruncation: allowTruncation)
         case let .addPlans(items, sample):
-            notices = try next.ledger.addPlans(items, sample: sample, now: now, reminders: state.options.reminders)
+            notices = try next.ledger.addPlans(items, sample: sample, now: now,
+                                              reminders: state.options.reminders, boundary: boundary)
         case let .delete(id):
             next.ledger.remove(id)
         case let .order(order):
@@ -55,10 +70,17 @@ public actor Journal {
         try persist(next)
         state = next
         revision += 1
-        return Snapshot(state: state, revision: revision, notices: notices)
+        switch change {
+        case let .save(plan, _, _): editVersions[plan.id] = revision
+        case let .addPlans(items, _):
+            for item in items { editVersions[item.plan.id] = revision }
+        case let .delete(id): editVersions[id] = nil
+        case .order, .options: break
+        }
+        return Snapshot(state: state, revision: revision, editVersions: editVersions, notices: notices)
     }
 
-    public func record(_ sample: Sample, revision expected: Int, boundary: Bool) throws -> Snapshot? {
+    public func record(_ sample: Sample, revision expected: Int, boundary: Date?) throws -> Snapshot? {
         guard revision == expected, !Task.isCancelled else { return nil }
         var next = state
         let events = try next.ledger.ingest(sample, boundary: boundary, reminders: state.options.reminders)
@@ -72,7 +94,7 @@ public actor Journal {
         }
         state = next
         revision += 1
-        return Snapshot(state: state, revision: revision, notices: events)
+        return Snapshot(state: state, revision: revision, editVersions: editVersions, notices: events)
     }
 
     public func flush() throws {

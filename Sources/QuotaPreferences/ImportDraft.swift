@@ -13,18 +13,18 @@ struct ImportDraft: Identifiable {
     var fetched = false
     var needsNodeReview: Bool { !draft.plan.nodeIDs.isEmpty }
 
-    init(_ source: ImportCandidate) {
+    init(_ source: ImportCandidate, at date: Date = Date()) {
         id = source.id
         matched = source.matched
         canFetch = source.canFetch
         // Only a verified subscription group can be preselected.
         selected = source.matched > 0 && source.plan.nodeIDs.isEmpty
         draft = PlanDraft(source.plan)
-        if source.failed || source.used != nil || source.plan.quota > 0 { apply(source) }
+        if source.failed || source.used != nil || source.plan.quota > 0 { apply(source, at: date) }
     }
 
     /// Preserve corrections, including a manually entered zero. Never apply by array position.
-    mutating func apply(_ source: ImportCandidate) {
+    mutating func apply(_ source: ImportCandidate, at date: Date = Date()) {
         guard source.id == id else { return }
         failed = source.failed
         guard !failed else { return }
@@ -35,7 +35,7 @@ struct ImportDraft: Identifiable {
         }
         if draft.reading.isEmpty, let used = source.used, used >= 0 {
             let capped = source.plan.quota > 0 ? min(used, source.plan.quota) : used
-            draft.reading = Amount.text(capped, factor: unit.bytes)
+            draft.setReading(Amount.text(capped, factor: unit.bytes), at: date)
         }
     }
 
@@ -43,8 +43,13 @@ struct ImportDraft: Identifiable {
         draft.value.quota > 0 && draft.used == draft.value.quota
     }
 
+    func staleReading(at now: Date = Date()) -> Bool {
+        (1...31).contains(day) && draft.staleReading(at: now, day: day)
+    }
+
     var selection: ImportSelection? {
-        guard selected, matched > 0, (1...31).contains(day), draft.validationError == nil else { return nil }
+        guard selected, matched > 0, (1...31).contains(day), draft.validationError == nil,
+              !staleReading() else { return nil }
         var plan = draft.value
         plan.day = day
         return ImportSelection(plan: plan, used: draft.used, sourceID: id, confirmedNameMatch: needsNodeReview)

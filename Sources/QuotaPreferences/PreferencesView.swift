@@ -2,8 +2,19 @@ import SwiftUI
 import QuotaCore
 
 @MainActor
+final class EditorSession {
+    var cancelImport: (@MainActor () -> Task<Void, Never>?)?
+    var cancelProvider: (@MainActor () -> Task<Void, Never>?)?
+}
+
+@MainActor
 public final class PreferencesModel: ObservableObject {
-    public var isEditing = false
+    @Published private(set) var editor: EditorSession?
+    public var isEditing: Bool { editor != nil }
+    @Published public var agentUnavailable = false
+    @Published var quickDraft: QuickDraft?
+    @Published public var quickError: String?
+    public var editVersions: [UUID: Int] = [:]
     @Published public var plans: [Plan] = []
     @Published public var nodes: [Node] = []
     @Published public var usage: [UUID: Int64] = [:]
@@ -12,7 +23,7 @@ public final class PreferencesModel: ObservableObject {
     @Published public var loginStatus = ""
     @Published public var connection = ""
 
-    public var onSave: @MainActor (Plan, Int64?) async throws -> Void = { _, _ in throw CancellationError() }
+    public var onSave: @MainActor (Plan, Int64?, EditStamp?, Bool) async throws -> Void = { _, _, _, _ in throw CancellationError() }
     public var onRemove: @MainActor (UUID) async throws -> Void = { _ in throw CancellationError() }
     public var onOrder: @MainActor ([UUID]) async throws -> Void = { _ in throw CancellationError() }
     public var onOptions: @MainActor (Options) async throws -> Void = { _ in throw CancellationError() }
@@ -21,48 +32,88 @@ public final class PreferencesModel: ObservableObject {
     public var onReadUsage: @MainActor (Set<String>) async throws -> [ImportCandidate] = { _ in throw CancellationError() }
     public var onReadLink: @MainActor (String) async throws -> [ImportCandidate] = { _ in throw CancellationError() }
     public var onImport: @MainActor ([ImportSelection]) async throws -> Void = { _ in throw CancellationError() }
-    public var cancelImport: (@MainActor () -> Task<Void, Never>?)?
+    public var cancelImport: (@MainActor () -> Task<Void, Never>?)? { editor?.cancelImport }
+    public var onProviderHost: @MainActor (UUID, EditStamp) async throws -> String = { _, _ in throw CancellationError() }
+    public var onProviderRead: @MainActor (UUID) async throws -> ProviderPreview = { _ in throw CancellationError() }
+    public var onProviderApply: @MainActor (UUID) async throws -> Void = { _ in throw CancellationError() }
+    public var onProviderClear: @MainActor () -> Void = {}
+    public var cancelProvider: (@MainActor () -> Task<Void, Never>?)? { editor?.cancelProvider }
 
     public init() {}
+
+    // Own the edit from selection until explicit completion or window close.
+    // SwiftUI can deliver disappearance after another window has already opened.
+    func openEditor() -> EditorSession? {
+        guard !isEditing, quick == nil else { return nil }
+        let session = EditorSession()
+        editor = session
+        return session
+    }
+
+    func closeEditor(_ session: EditorSession) {
+        guard editor === session else { return }
+        let importing = session.cancelImport
+        let checking = session.cancelProvider
+        session.cancelImport = nil
+        session.cancelProvider = nil
+        _ = importing?()
+        _ = checking?()
+        editor = nil
+    }
+
+    public func closeEditor() {
+        if let editor { closeEditor(editor) }
+    }
+
+    func stamp(_ plan: Plan) -> EditStamp {
+        EditStamp(plan: plan, version: editVersions[plan.id, default: 0], now: Date())
+    }
 }
 
-private struct Selection {
-    let plan: Plan
-    let isNew: Bool
-    let calibrating: Bool
-
-    init(_ plan: Plan? = nil, calibrating: Bool = false) {
-        self.plan = plan ?? Plan()
-        isNew = plan == nil
-        self.calibrating = calibrating
-    }
+private enum Selection {
+    case plan(Plan, EditStamp?, calibrating: Bool)
+    case importing(ImportMethod)
 }
 
 public struct PreferencesView: View {
     @ObservedObject private var model: PreferencesModel
-    @State private var editing: Selection?
-    @State private var importing: ImportMethod?
+    @State private var route: (session: EditorSession, selection: Selection)?
     @State private var removing: Plan?
     @State private var showGeneral = false
     @State private var error: String?
     @State private var busy = false
+    @State private var copied = false
 
     public init(model: PreferencesModel, editID: UUID? = nil, add: Bool = false) {
         self.model = model
         let target = model.plans.first { $0.id == editID }
-        _editing = State(initialValue: target.map { Selection($0, calibrating: true) } ?? (add ? Selection() : nil))
+        if (target != nil || add), let session = model.openEditor() {
+            _route = State(initialValue: (session, .plan(target ?? Plan(), target.map(model.stamp), calibrating: target != nil)))
+        }
+    }
+
+    private func open(_ selection: Selection) {
+        if let session = model.openEditor() { route = (session, selection) }
+    }
+
+    private func finish(_ session: EditorSession) {
+        guard route?.session === session else { return }
+        model.closeEditor(session)
+        route = nil
     }
 
     public var body: some View {
         Group {
-            if let importing {
-                ImportView(model: model, method: importing) { self.importing = nil }
-            } else if let editing {
-                PlanEditor(model: model, plan: editing.plan, isNew: editing.isNew,
-                           calibrating: editing.calibrating) { self.editing = nil }
-                    .id(editing.plan.id)
-                    .onAppear { model.isEditing = true }
-                    .onDisappear { model.isEditing = false }
+            if let route {
+                switch route.selection {
+                case .importing(let method):
+                    ImportView(model: model, session: route.session, method: method) { finish(route.session) }
+                        .id(ObjectIdentifier(route.session))
+                case let .plan(plan, stamp, calibrating):
+                    PlanEditor(model: model, session: route.session, plan: plan, stamp: stamp,
+                               calibrating: calibrating) { finish(route.session) }
+                        .id(ObjectIdentifier(route.session))
+                }
             } else {
                 overview
             }
@@ -100,7 +151,7 @@ public struct PreferencesView: View {
             Divider()
             ConnectionBar(model: model, busy: busy)
         }
-        .disabled(busy)
+        .disabled(busy || model.quick != nil)
         .alert(tr("删除套餐？", "Delete plan?"), isPresented: presented($removing), presenting: removing) { plan in
             Button(tr("取消", "Cancel"), role: .cancel) {}
             Button(tr("删除", "Delete"), role: .destructive) {
@@ -117,13 +168,13 @@ public struct PreferencesView: View {
 
     private var addButtons: some View {
         HStack(spacing: 10) {
-            Button { importing = .local } label: {
+            Button { open(.importing(.local)) } label: {
                 Label(tr("从 Surge 导入", "Import from Surge"), systemImage: "square.and.arrow.down")
             }.buttonStyle(.borderedProminent)
-            Button { importing = .link } label: {
+            Button { open(.importing(.link)) } label: {
                 Label(tr("粘贴订阅链接", "Paste Link"), systemImage: "link")
             }
-            Button { editing = Selection() } label: {
+            Button { open(.plan(Plan(), nil, calibrating: false)) } label: {
                 Label(tr("手动添加", "Add Manually"), systemImage: "plus")
             }
             .keyboardShortcut("n", modifiers: .command)
@@ -175,15 +226,16 @@ public struct PreferencesView: View {
                     .disabled(index + 1 >= model.plans.count).help(tr("下移", "Move down")).accessibilityLabel(tr("下移", "Move down"))
             }
             .buttonStyle(.borderless)
-            Button(tr("校准", "Calibrate")) { editing = Selection(plan, calibrating: true) }
+            Button(tr("校准", "Calibrate")) { open(.plan(plan, model.stamp(plan), calibrating: true)) }
                 .buttonStyle(.bordered)
-            Button(tr("编辑", "Edit")) { editing = Selection(plan) }
+            Button(tr("编辑", "Edit")) { open(.plan(plan, model.stamp(plan), calibrating: false)) }
                 .buttonStyle(.bordered)
             Menu {
                 Button(plan.pinned ? tr("取消置顶", "Unpin") : tr("置顶到菜单栏", "Pin to menu bar")) {
                     var updated = plan
                     updated.pinned.toggle()
-                    perform { try await model.onSave(updated, nil) }
+                    let stamp = model.stamp(plan)
+                    perform { try await model.onSave(updated, nil, stamp, false) }
                 }
                 Divider()
                 Button(tr("删除套餐…", "Delete Plan…"), role: .destructive) { removing = plan }
@@ -258,6 +310,34 @@ public struct PreferencesView: View {
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 .disabled(!model.options.reminders.enabled)
+            }
+            Section(tr("Agent 命令行", "Agent CLI")) {
+                Toggle(tr("允许本机命令行写入", "Allow local CLI writes"), isOn: option(\.cliWrite))
+                Text(tr("同一 macOS 用户下的程序可查询用量。开启后，这些程序也可校准用量。",
+                        "Apps running as this macOS user can read usage. Enable writes to let them calibrate it too."))
+                    .font(.callout).foregroundStyle(.secondary)
+                if let path = Bundle.main.executablePath {
+                    Button(copied ? tr("已复制路径", "Path copied") : tr("复制调用路径", "Copy executable path")) {
+                        NSPasteboard.general.clearContents()
+                        copied = NSPasteboard.general.setString(path, forType: .string)
+                    }
+                    .help(path)
+                    .task(id: copied) {
+                        guard copied else { return }
+                        try? await Task.sleep(for: .seconds(2))
+                        copied = false
+                    }
+                    if path.contains("/AppTranslocation/") {
+                        Text(tr("当前路径是临时路径。请先将应用移至「应用程序」并重新打开。",
+                                "This path is temporary. Move the app to Applications and reopen it first."))
+                            .font(.callout).foregroundStyle(.orange)
+                    }
+                }
+                if model.agentUnavailable {
+                    Text(tr("本机命令行暂不可用，菜单栏计量不受影响。",
+                            "The local CLI is unavailable. Menu bar metering is unaffected."))
+                        .font(.callout).foregroundStyle(.orange)
+                }
             }
         }
         .formStyle(.grouped)

@@ -1,5 +1,5 @@
 import XCTest
-@testable import QuotaPreferences
+import QuotaCore
 
 final class AmountTests: XCTestCase {
     func testAmountsRetainEveryByteWhenChangingDisplayUnits() {

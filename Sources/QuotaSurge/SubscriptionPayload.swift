@@ -8,6 +8,7 @@ struct SubscriptionPayload: Sendable {
     let quota: Int64?
     let used: Int64?
     let overLimit: Bool
+    private let expirySeconds: Int64?
 
     init(body: Data, userInfo: String?, title: String?) throws {
         guard let text = String(data: body, encoding: .utf8) else { throw SurgeError.incompatible }
@@ -16,6 +17,7 @@ struct SubscriptionPayload: Sendable {
         self.names = names
         self.title = Self.suggestion(title).flatMap { names.contains($0) ? nil : $0 }
         let values = Self.byteCounts(userInfo)
+        expirySeconds = values["expire"]
         quota = values["total"].flatMap { $0 > 0 ? $0 : nil }
         if let quota, let upload = values["upload"], let download = values["download"] {
             // Compare before adding so even two very large valid counters cannot overflow.
@@ -25,6 +27,16 @@ struct SubscriptionPayload: Sendable {
             overLimit = false
             used = nil
         }
+    }
+
+    /// Existing-plan calibration is stricter than the initial import. An absent
+    /// or zero expiry makes no assertion. Invalid or repeated fields fail closed.
+    func activeExpiry(at now: Date) throws -> Date? {
+        guard let expirySeconds else { throw ImportError.unavailable }
+        if expirySeconds == 0 { return nil }
+        let date = Date(timeIntervalSince1970: Double(expirySeconds))
+        guard date > now else { throw ImportError.unavailable }
+        return date
     }
 
     private static let protocols: Set<String> = [
@@ -61,17 +73,17 @@ struct SubscriptionPayload: Sendable {
     private static func byteCounts(_ header: String?) -> [String: Int64] {
         guard let header, header.utf8.count <= 4096 else { return [:] }
         var seen = Set<String>()
-        var values = [String: Int64]()
+        var values = ["expire": Int64(0)]
         for part in header.split(separator: ";") {
             let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             let key = pair[0].trimmingCharacters(in: .whitespaces).lowercased()
-            guard ["total", "upload", "download"].contains(key) else { continue }
+            guard ["total", "upload", "download", "expire"].contains(key) else { continue }
             guard seen.insert(key).inserted, pair.count == 2 else {
                 values.removeValue(forKey: key)
                 continue
             }
             let value = pair[1].trimmingCharacters(in: .whitespaces)
-            if value.utf8.allSatisfy({ (48...57).contains($0) }) { values[key] = Int64(value) }
+            values[key] = value.utf8.allSatisfy({ (48...57).contains($0) }) ? Int64(value) : nil
         }
         return values
     }

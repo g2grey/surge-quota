@@ -82,19 +82,27 @@ struct CLIProcess: Sendable {
 
         let clock = ContinuousClock()
         var deadline = clock.now.advanced(by: .seconds(timeout))
-        var fd = pollfd(fd: output.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        let stdout = output.fileHandleForReading.fileDescriptor
+        var fds = [
+            pollfd(fd: stdout, events: Int16(POLLIN), revents: 0),
+            pollfd(fd: cancellation.signal, events: Int16(POLLIN), revents: 0)
+        ]
         var chunk = [UInt8](repeating: 0, count: 32_768)
         var buffer = Data()
         let frameLimit = 2 * 1_024 * 1_024
         let dumpLimit = 16 * 1_024 * 1_024
         while true {
             try cancellation.check()
-            guard clock.now < deadline else { throw SurgeError.timeout }
-            let ready = poll(&fd, 1, 100)
+            let remaining = clock.now.duration(to: deadline)
+            guard remaining > .zero else { throw SurgeError.timeout }
+            let milliseconds = min(Double(Int32.max), ceil(remaining / .milliseconds(1)))
+            let ready = poll(&fds, 2, Int32(milliseconds))
             if ready == 0 { continue }
             if ready < 0 && errno == EINTR { continue }
-            guard ready > 0, fd.revents & Int16(POLLNVAL | POLLERR) == 0 else { throw SurgeError.offline }
-            let bytes = chunk.withUnsafeMutableBytes { Darwin.read(fd.fd, $0.baseAddress, $0.count) }
+            try cancellation.check()
+            guard ready > 0, fds[1].revents == 0, fds[0].revents & Int16(POLLNVAL | POLLERR) == 0
+            else { throw SurgeError.offline }
+            let bytes = chunk.withUnsafeMutableBytes { Darwin.read(stdout, $0.baseAddress, $0.count) }
             if bytes < 0 && errno == EINTR { continue }
             guard bytes >= 0 else { throw SurgeError.offline }
             if bytes == 0 { break }
@@ -134,7 +142,17 @@ struct CLIProcess: Sendable {
 private final class Cancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
-    func request() { lock.withLock { cancelled = true } }
+    // Closing the only write end wakes poll even if stdout stays silent. The
+    // read end stays alive until the worker has stopped polling and reaped its child.
+    private let wake = Pipe()
+    var signal: Int32 { wake.fileHandleForReading.fileDescriptor }
+    func request() {
+        lock.withLock {
+            guard !cancelled else { return }
+            cancelled = true
+            try? wake.fileHandleForWriting.close()
+        }
+    }
     func check() throws {
         if lock.withLock({ cancelled }) { throw CancellationError() }
     }

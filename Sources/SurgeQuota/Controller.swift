@@ -8,12 +8,21 @@ import UserNotifications
 
 struct UserError: LocalizedError {
     let errorDescription: String?
-    init(_ description: String) { errorDescription = description }
+    let code: AgentFailure
+    init(_ description: String, code: AgentFailure = .failed) {
+        errorDescription = description
+        self.code = code
+    }
 }
 
 @MainActor
 final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, ObservableObject {
-    private let client = SurgeClient()
+    private let client: SurgeClient
+    private var agentServer: AgentServer?
+    private var directory: URL?
+    private var tickets = CalibrationTickets()
+    private var provider: ProviderCheck?
+    private(set) var conflicts = Set<UUID>()
     let preferences = PreferencesModel()
     private var journal: Journal?
     private var revision = 0
@@ -26,10 +35,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
     private var failures = 0
     private var editing = false
     private var closing = false
-    private var pendingBoundary = false
     private var suspended = false
     private var unresolved = 0
-    private var nextBoundary: Date?
+    private var resets = ResetSchedule()
     @Published private(set) var state = AppState()
     @Published private(set) var problem: String?
     @Published private(set) var warning: String?
@@ -39,8 +47,42 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
     @Published private(set) var displayDate = Date()
     private var item: NSStatusItem?
     private var strip: StatusStrip?
-    private let popover = NSPopover()
+    private lazy var popover = NSPopover()
     private var window: NSWindow?
+
+    init(client: SurgeClient = SurgeClient()) {
+        self.client = client
+        super.init()
+    }
+
+    func attach(file: StateFile, directory: URL) async throws {
+        let journal = try await Task.detached { try Journal(file: file) }.value
+        self.journal = journal
+        self.directory = directory
+        configurePreferences()
+        configureProvider()
+        apply(await journal.current())
+        startAgent()
+    }
+
+    private func startAgent() {
+        guard let directory else { return }
+        agentServer = try? AgentServer(directory: directory) { [weak self] request in
+            guard let self else { return .error(.busy) }
+            return await self.handle(request)
+        }
+        preferences.agentUnavailable = agentServer == nil
+    }
+
+    func stopServices() {
+        closing = true
+        agentServer?.stop()
+        tickets = CalibrationTickets()
+        provider = nil
+        nextTick?.cancel()
+        watcher?.cancel()
+        request?.cancel()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if CommandLine.arguments.contains("--check-connection") {
@@ -52,11 +94,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
                 let folder = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                          appropriateFor: nil, create: true)
                     .appendingPathComponent("Surge Quota", isDirectory: true)
-                let journal = try await Task.detached { try Journal(file: StateFile(directory: folder)) }.value
-                self.journal = journal
+                let file = try await Task.detached { try StateFile(directory: folder) }.value
+                try await attach(file: file, directory: folder)
                 configureUI()
-                configurePreferences()
-                apply(await journal.current())
+                redraw()
                 updateSystemStatus()
                 refresh()
                 NSWorkspace.shared.notificationCenter.addObserver(
@@ -114,12 +155,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let journal else { return .terminateNow }
         if closing || editing { NSSound.beep(); return .terminateCancel }
-        closing = true
+        stopServices()
         let importing = preferences.cancelImport?()
-        nextTick?.cancel()
-        watcher?.cancel()
-        request?.cancel()
+        let checking = preferences.cancelProvider?()
         Task {
+            await checking?.value
             await importing?.value
             await watcher?.value
             await request?.value
@@ -132,7 +172,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
                 alert.addButton(withTitle: tr("取消", "Cancel"))
                 alert.addButton(withTitle: tr("退出", "Quit"))
                 let quit = alert.runModal() == .alertSecondButtonReturn
-                if !quit { closing = false; refresh(); startWatcher() }
+                if !quit { closing = false; startAgent(); refresh(); startWatcher() }
                 sender.reply(toApplicationShouldTerminate: quit)
             }
         }
@@ -141,6 +181,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
 
     @objc private func willSleep() {
         suspended = true
+        tickets = CalibrationTickets()
+        _ = preferences.cancelProvider?()
+        provider = nil
         nextTick?.cancel()
         request?.cancel()
         Task { try? await journal?.flush() }
@@ -148,8 +191,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
 
     @objc private func woke() {
         suspended = false
-        nextBoundary = nil
-        pendingBoundary = false
+        resets.woke(at: Date())
+        redraw()
         rate = RefreshRate()
         nextTick?.cancel()
         Task {
@@ -196,7 +239,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         }
         if preferences.usage != currentUsage { preferences.usage = currentUsage }
         let plans = QuotaText.visible(state.ledger.plans)
-        let items = plans.map { Meter(plan: $0, state: state, now: displayDate) }
+        let items = plans.map { Meter(plan: $0, state: state, now: displayDate, conflict: conflicts.contains($0.id)) }
         if let strip, let button = item?.button {
             let width = strip.update(items, style: state.options.style, paused: problem != nil,
                                      warning: warning != nil || degraded)
@@ -207,9 +250,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
             button.toolTip = hint
             button.setAccessibilityLabel(hint)
         }
-        preferences.connection = problem ?? warning ?? (degraded
-            ? tr("实时监听暂停，低频采样中", "Live stream paused · periodic updates")
-            : lastSuccess == nil ? tr("正在连接…", "Connecting…") : tr("已连接本机 Surge", "Connected to Surge"))
+        if state.ledger.plans.isEmpty {
+            preferences.connection = problem ?? (preferences.nodes.isEmpty
+                ? tr("添加套餐后开始监测", "Monitoring starts after adding a plan")
+                : tr("已读取本机节点", "Local proxies loaded"))
+        } else {
+            preferences.connection = problem ?? warning ?? (degraded
+                ? tr("实时监听暂停，低频采样中", "Live stream paused · periodic updates")
+                : lastSuccess == nil ? tr("正在连接…", "Connecting…") : tr("已连接本机 Surge", "Connected to Surge"))
+        }
     }
 
     @objc private func togglePanel() {
@@ -221,7 +270,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         refresh()
     }
 
-    @objc private func panelClosed() { schedule() }
+    @objc private func panelClosed() {
+        preferences.closeQuick()
+        schedule()
+    }
 
     func showSettings(editID: UUID? = nil, add: Bool = false) {
         popover.performClose(nil)
@@ -250,15 +302,24 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
     }
 
     func windowWillClose(_ notification: Notification) {
-        _ = preferences.cancelImport?()
-        preferences.isEditing = false
+        preferences.closeEditor()
+        provider = nil
+        (notification.object as? NSWindow)?.contentViewController = nil
     }
 
     private func apply(_ updated: Snapshot, sample: Sample? = nil) {
         guard updated.revision >= revision else { return }
         revision = updated.revision
         state = updated.state
+        preferences.editVersions = updated.editVersions
+        if !state.options.cliWrite { tickets = CalibrationTickets() }
         if let sample {
+            if var check = provider, check.progress != nil {
+                do {
+                    try check.progress?.observe(sample, plans: state.ledger.plans)
+                    provider = check
+                } catch { provider = nil }
+            }
             unresolved = sample.unknown
             lastSuccess = sample.date
             problem = nil
@@ -267,17 +328,25 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         }
         let plans = state.ledger.plans
         let mapping = Ownership(plans: plans, nodes: preferences.nodes)
+        conflicts = mapping.conflictedPlans
         owners = Set(mapping.owners.keys)
         warning = lastSuccess == nil ? nil : Self.mappingWarning(plans, mapping, unknown: unresolved)
         preferences.plans = plans
         preferences.options = state.options
-        nextBoundary = plans.map { Cycle(plan: $0, at: sample?.date ?? Date()).end }.min()
-        redraw()
+        resets.update(edges: Set(state.ledger.accounts.values.map(\.cycle.end)))
         if plans.isEmpty {
             watcher?.cancel()
+            nextTick?.cancel()
+            request?.cancel()
             rate = RefreshRate()
             degraded = false
+            lastRun = .distantPast
+            lastSuccess = nil
+            problem = nil
+            preferences.nodes = []
+            failures = 0
         } else { startWatcher() }
+        redraw()
         for notice in updated.notices { notify(notice) }
     }
 
@@ -296,32 +365,42 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         return unknown > 0 ? tr("有无法识别的节点，已排除", "Unrecognized nodes excluded") : nil
     }
 
-    func refresh() {
-        guard request == nil, let journal, !closing, !editing, !suspended else { return }
+    func refresh(onDemand: Bool = false) {
+        let catalogOnly = state.ledger.plans.isEmpty
+        guard (!catalogOnly || onDemand), request == nil, let journal, !closing, !editing, !suspended else { return }
         nextTick?.cancel()
         let expected = revision
         let started = Date()
-        let boundary = pendingBoundary || (nextBoundary.map { $0 <= started && started.timeIntervalSince($0) < 3 } ?? false)
-        pendingBoundary = false
         refreshing = true
         request = Task {
+            var recordedAt: Date?
             defer {
                 refreshing = false
                 request = nil
-                lastRun = Date()
+                if !catalogOnly { lastRun = Date() }
+                if let recordedAt { resets.finished(sampled: recordedAt, at: lastRun) }
                 schedule()
             }
             do {
-                let sample = try await client.sample()
+                let sample = try await client.sample(forceMapping: catalogOnly)
                 try Task.checkCancellation()
-                let crossed = nextBoundary.map { started < $0 && sample.date >= $0 && sample.date.timeIntervalSince($0) < 3 } ?? false
-                guard let snapshot = try await journal.record(sample, revision: expected, boundary: boundary || crossed) else { return }
+                if catalogOnly {
+                    preferences.nodes = sample.nodes
+                    problem = nil
+                    failures = 0
+                    redraw()
+                    return
+                }
+                let boundary = resets.boundary(started: started, sampled: sample.date)
+                guard let snapshot = try await journal.record(sample, revision: expected, boundary: boundary) else { return }
                 apply(snapshot, sample: sample)
+                recordedAt = sample.date
                 if degraded, let speeds = try? await client.speeds(), !Task.isCancelled {
                     updateRate(speeds)
                 }
             } catch {
                 if !Task.isCancelled, revision == expected {
+                    resets.failed()
                     failures = min(6, failures + 1)
                     problem = Self.message(error)
                     redraw()
@@ -332,23 +411,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
 
     private func schedule() {
         nextTick?.cancel()
-        guard !closing, !suspended, request == nil, !editing else { return }
+        guard !state.ledger.plans.isEmpty, !closing, !suspended, request == nil, !editing else { return }
         let now = Date()
         var delay = popover.isShown && rate.interval == 5 ? 1 : rate.interval
         if failures > 0 { delay = min(60, 2 << failures) }
         let normal = max(0.1, Double(delay) - now.timeIntervalSince(lastRun))
-        var wait = normal
-        var cutoff: Date?
-        if let boundary = nextBoundary, boundary > now, boundary.timeIntervalSince(now) <= normal {
-            wait = boundary.timeIntervalSince(now)
-            cutoff = boundary
-        }
+        let wait = resets.delay(at: now, normal: normal, retrying: failures > 0)
         nextTick = Task {
             do { try await Task.sleep(for: .seconds(wait)) } catch { return }
-            if let cutoff {
-                let lag = Date().timeIntervalSince(cutoff)
-                pendingBoundary = lag >= 0 && lag <= 3
-            }
             refresh()
         }
     }
@@ -412,15 +482,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         }
         preferences.onImport = { [weak self] selections in
             guard let self else { throw CancellationError() }
+            let started = Date()
             try await self.perform {
                 let sample = try await self.client.prepareImport(selections)
+                guard selections.allSatisfy({
+                    $0.used == nil || Cycle(plan: $0.plan, at: started) == Cycle(plan: $0.plan, at: sample.date)
+                }) else { throw ImportError.changedSource }
                 try Task.checkCancellation()
                 return .addPlans(selections, sample)
             }
         }
-        preferences.onSave = { [weak self] plan, used in
-            guard let self else { return }
-            try await self.perform {
+        preferences.onSave = { [weak self] plan, used, stamp, allowTruncation in
+            guard let self else { throw CancellationError() }
+            let started = Date()
+            try await self.perform(stamp: stamp, allowTruncation: allowTruncation) {
                 let prior = self.state.ledger.plans.first { $0.id == plan.id }
                 let rebind = prior.map {
                     $0.nodeIDs != plan.nodeIDs || $0.groupIDs != plan.groupIDs || $0.prefixes != plan.prefixes
@@ -429,10 +504,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
                     && self.state.ledger.accounts[plan.id]?.calibrated == true
                 let sample: Sample?
                 if used != nil || rebind || changedQuota {
-                    sample = try await self.client.sample()
+                    sample = try await self.client.sample(forceMapping: true)
                 } else if prior == nil && !self.state.ledger.plans.isEmpty {
-                    sample = try? await self.client.sample()
+                    sample = try? await self.client.sample(forceMapping: true)
                 } else { sample = nil }
+                if used != nil, let sample, Cycle(plan: plan, at: started) != Cycle(plan: plan, at: sample.date) {
+                    throw LedgerError.staleEdit
+                }
                 return .save(plan, used, sample)
             }
         }
@@ -442,26 +520,42 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
             guard let self else { return }
             try await self.setOptions(options)
         }
-        preferences.onRetry = { [weak self] in self?.refresh() }
+        preferences.onRetry = { [weak self] in self?.refresh(onDemand: true) }
     }
 
-    private func perform(_ build: () async throws -> Edit) async throws {
-        guard !editing, !closing, let journal else {
-            throw UserError(tr("请稍后重试", "Please try again shortly"))
+    private func perform(stamp: EditStamp? = nil, allowTruncation: Bool = false,
+                         _ build: () async throws -> Edit) async throws {
+        guard !editing, !closing, !suspended, let journal else {
+            throw UserError(tr("请稍后重试", "Please try again shortly"), code: .busy)
         }
         editing = true
         nextTick?.cancel()
         defer { editing = false; schedule() }
         do {
             await request?.value
+            try Task.checkCancellation()
+            let started = Date()
             let change = try await build()
-            let updated = try await journal.edit(change, now: Date())
+            guard !closing, !suspended else { throw CancellationError() }
+            let sample: Sample?
             switch change {
-            case .save(_, _, let sample?), .addPlans(_, let sample):
-                lastRun = Date()
-                apply(updated, sample: sample)
-            default: apply(updated)
+            case .save(_, _, let reading): sample = reading
+            case .addPlans(_, let reading): sample = reading
+            default: sample = nil
             }
+            let boundary = sample.flatMap { resets.boundary(started: started, sampled: $0.date) }
+            let updated = try await journal.edit(change, now: Date(), stamp: stamp,
+                                                 boundary: boundary, allowTruncation: allowTruncation)
+            if sample != nil { lastRun = Date() }
+            apply(updated, sample: sample)
+            if let sample { resets.finished(sampled: sample.date, at: Date()) }
+        } catch LedgerError.truncation {
+            lastRun = .distantPast
+            throw UserError(tr("最新用量超过新额度。请刷新并重新确认。", "Usage now exceeds the new allowance. Refresh and confirm again."))
+        } catch LedgerError.staleEdit {
+            throw UserError(tr("套餐或周期已变化，请重新打开。", "The plan or cycle changed. Reopen the editor."), code: .stale)
+        } catch let error as AgentFailure {
+            throw error
         } catch let error as ImportError {
             throw error
         } catch {
@@ -483,8 +577,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
     }
 
     private func updateSystemStatus() {
+        guard Bundle.main.bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier != nil else { return }
         preferences.loginStatus = SystemOptions.loginDescription(SMAppService.mainApp.status)
-        guard Bundle.main.bundleIdentifier != nil else { return }
         Task {
             switch await UNUserNotificationCenter.current().notificationSettings().authorizationStatus {
             case .authorized, .provisional: preferences.notificationStatus = tr("系统允许通知", "Notifications allowed")
@@ -495,7 +589,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
     }
 
     private func notify(_ notice: Notice) {
-        guard state.options.reminders.enabled, Bundle.main.bundleIdentifier != nil,
+        guard state.options.reminders.enabled, Bundle.main.bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier != nil,
               let account = state.ledger.accounts[notice.planID],
               let plan = state.ledger.plans.first(where: { $0.id == notice.planID }) else { return }
         let content = UNMutableNotificationContent()
@@ -522,5 +616,106 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         if error is StorageError { return tr("无法保存，请检查磁盘和目录权限", "Cannot save. Check disk space and permissions.") }
         if error is LedgerError { return tr("统计或设置无效，已保留上次记录", "Invalid reading or settings. Previous data retained.") }
         return tr("操作未完成，请检查系统设置后重试", "Check System Settings and try again")
+    }
+}
+
+extension Controller {
+    private func eligiblePlan(_ id: UUID, _ stamp: EditStamp) throws -> Plan {
+        guard !suspended, !closing, let plan = state.ledger.plans.first(where: { $0.id == id }),
+              stamp.matches(plan, version: preferences.editVersions[id, default: 0], now: Date())
+        else { throw LedgerError.staleEdit }
+        return plan
+    }
+
+    private func configureProvider() {
+        preferences.onProviderClear = { [weak self] in self?.provider = nil }
+        preferences.onProviderHost = { [weak self] id, stamp in
+            guard let self else { throw CancellationError() }
+            self.provider = nil
+            do {
+                _ = try self.eligiblePlan(id, stamp)
+                let source = try await self.client.providerSource(for: id, plans: self.state.ledger.plans)
+                try Task.checkCancellation()
+                _ = try self.eligiblePlan(id, stamp)
+                self.provider = ProviderCheck(source: source, stamp: stamp)
+                return source.host
+            } catch {
+                throw UserError(tr("当前来源或节点归属无法核实，请手动校准。",
+                                   "Can't verify the current source and proxies. Enter usage manually."))
+            }
+        }
+        preferences.onProviderRead = { [weak self] id in
+            guard let self, var check = self.provider else { throw CancellationError() }
+            do {
+                _ = try self.eligiblePlan(id, check.stamp)
+                let reading = try await self.client.readProvider(check.source, plans: self.state.ledger.plans)
+                try Task.checkCancellation()
+                let plan = try self.eligiblePlan(id, check.stamp)
+                guard self.provider?.stamp == check.stamp, self.lastSuccess ?? .distantPast <= reading.anchor.date
+                else { throw ImportError.changedSource }
+                check.progress = try UsageProgress(plan: plan, plans: self.state.ledger.plans,
+                                                   used: reading.used, anchor: reading.anchor)
+                check.expiresAt = reading.expiresAt
+                // Compare at the same local sample, without moving the real baseline or sending reminders.
+                var preview = self.state
+                try preview.ledger.ingest(reading.anchor)
+                let local = Meter(plan: plan, state: preview, now: reading.anchor.date).used
+                self.provider = check
+                return ProviderPreview(used: reading.used, overLimit: reading.overLimit,
+                                       date: reading.anchor.date, localUsed: local)
+            } catch {
+                throw UserError(tr("无法核实本期用量、有效期或总额度，请手动校准。",
+                                   "Couldn't verify usage, expiry or allowance. Enter usage manually."))
+            }
+        }
+        preferences.onProviderApply = { [weak self] id in
+            let stale = UserError(tr("读数已失效，请重新核对或手动校准。",
+                                     "Reading expired. Check again or enter usage manually."))
+            guard let self, let check = self.provider else { throw stale }
+            do {
+                try await self.perform(stamp: check.stamp) {
+                    _ = try self.eligiblePlan(id, check.stamp)
+                    let sample = try await self.client.prepareCalibration(check.source, plans: self.state.ledger.plans)
+                    try Task.checkCancellation()
+                    guard self.provider?.stamp == check.stamp, var progress = self.provider?.progress,
+                          check.expiresAt.map({ $0 > Date() }) ?? true else { throw stale }
+                    try progress.observe(sample, plans: self.state.ledger.plans)
+                    return .save(progress.plan, progress.used, sample)
+                }
+                self.provider = nil
+            } catch let error as UserError { throw error }
+            catch { throw stale }
+        }
+    }
+
+    func handle(_ request: AgentRequest) async -> AgentResponse {
+        guard !closing, !suspended, journal != nil else { return .error(.busy) }
+        let now = Date()
+        switch request {
+        case .status:
+            let keys = tickets.issue(state, versions: preferences.editVersions, now: now)
+            return .status(state, now: now, tokens: keys, stale: problem != nil || lastSuccess == nil,
+                           conflicts: conflicts)
+        case .calibrate(let input):
+            guard state.options.cliWrite else { return .error(.writeDisabled) }
+            guard !editing, !preferences.isEditing, preferences.quick == nil else { return .error(.busy) }
+            guard let plan = state.ledger.plans.first(where: { $0.id == input.id }) else { return .error(.notFound) }
+            let version = preferences.editVersions[plan.id, default: 0]
+            guard let stamp = tickets.lookup(input.token, plan: plan, version: version, now: now)
+            else { return .error(.stale) }
+            do {
+                let used = try input.used(quota: plan.quota)
+                try await perform(stamp: stamp) {
+                    let sample = try await client.sample(forceMapping: true)
+                    guard !preferences.isEditing, preferences.quick == nil else { throw AgentFailure.busy }
+                    guard state.options.cliWrite, tickets.lookup(input.token, plan: plan, version: version, now: Date()) != nil
+                    else { throw AgentFailure.stale }
+                    return .save(plan, used, sample)
+                }
+                return .saved
+            } catch let error as AgentFailure { return .error(error) }
+            catch let error as UserError { return .error(error.code) }
+            catch { return .error(.failed) }
+        }
     }
 }

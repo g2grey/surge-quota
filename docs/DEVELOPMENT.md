@@ -28,7 +28,7 @@ Surge Quota 用 Swift 6、SwiftPM、AppKit 和 SwiftUI 构建。应用从本机 
 | `--raw dump policy-group-sub-policies` | 展开嵌套策略组，识别末级代理、所属组和同名歧义。 |
 | `--raw watch traffic` | 从 `connector` 读取已归属代理的 `inCurrentSpeed` 和 `outCurrentSpeed`，控制刷新频率。 |
 | `--raw dump traffic` | 监听不可用时，在累计采样成功后尝试获取分策略速率。 |
-| `profile section get "Proxy Group"` | 仅在用户操作导入时检查当前配置的订阅来源。 |
+| `profile section get "Proxy Group"` | 仅在导入或用户核对已有套餐时检查当前配置的订阅来源。 |
 
 [SurgeClient](../Sources/QuotaSurge/SurgeClient.swift) 分开验证累计统计和速率事件。有效的空 `result` 允许建立空基线。无输出、结构缺失、超时或命令失败时保留上次成功的账本和采样时间。监听确认只表示已订阅事件，不能替代有效的速率帧。监听累计值、接口汇总、组汇总和速率积分都不用于记账。
 
@@ -43,9 +43,15 @@ Surge Quota 用 Swift 6、SwiftPM、AppKit 和 SwiftUI 构建。应用从本机 
 
 - [本机扫描](../Sources/QuotaSurge/SourceScan.swift) 按独立的 `policy-path` 合并来源，核对名称前缀和末级成员。包含显式成员、引用其他组或包含全部代理的混合组不自动绑定。组绑定跟随成员变化。
 - [订阅读取](../Sources/QuotaSurge/SubscriptionTransport.swift) 只向用户选定的 HTTPS 地址发送 GET。临时会话禁用缓存、Cookie 和凭据复用，拒绝重定向。请求超时 8 秒，资源超时 12 秒，响应体上限 4 MiB。链接、配置和原始响应不进账本、CLI 参数或日志。
-- [响应解析](../Sources/QuotaSurge/SubscriptionPayload.swift) 识别 Surge 代理列表，不跟随嵌套资源。`Subscription-Userinfo` 中正数 `total` 提供额度，`upload` 和 `download` 都有效时才相加并按总额封顶。忽略 `expire`。批量读取时各来源独立返回结果，缺失用量不填零。
+- [响应解析](../Sources/QuotaSurge/SubscriptionPayload.swift) 识别 Surge 代理列表，不跟随嵌套资源。`Subscription-Userinfo` 中正数 `total` 提供额度，`upload` 和 `download` 都有效时才相加并按总额封顶。首次导入忽略 `expire`。批量读取时各来源独立返回结果，缺失用量不填零。
 - 粘贴地址与已知来源一致且至少一个成员可核实时才绑定组。只有名称可用时，单节点列表要求该节点命中，多节点列表要求至少两个本机匹配项。匹配项与已知来源重叠时拒绝推断。其余候选默认不勾选，需用户确认。
 - 保存前重新采样并核对来源。按名称确认的节点、所属组和方向键映射必须与预览一致，累计数字允许增长。即使手动编辑能指定单个节点优先归属，导入也不能抢占已分配的节点。[批量导入](../Sources/QuotaCore/Import.swift) 对选中项共用一份快照，统一校验后一次提交。任一项失败时原账本不变。
+
+### 已有套餐的读数
+
+打开校准页时仅在本机检查独立组。用户确认当前主机并主动读取时，核对组集合、来源、前缀、成员、节点身份和实际归属。禁止混合手选或前缀规则。每次仅 GET 一个来源，要求返回的代理列表覆盖本地成员，三项字节数有效，额度完全相同。缺失或为零的 `expire` 不判断到期，过期、格式错误或重复字段拒绝校准。超额按耗尽预览。
+
+网络等待不占编辑锁。响应后重新采样，在内存中跟踪确认前的有效增量。预览使用同一份本机样本估算差额，确认前重新检查来源与归属。任一中间样本回退、方向键不连续、切换周期或期间改过该套餐均拒绝旧结果。放弃时丢弃临时状态。
 
 ## 3. 计量与恢复
 
@@ -61,14 +67,16 @@ Surge Quota 用 Swift 6、SwiftPM、AppKit 和 SwiftUI 构建。应用从本机 
 ```
 
 - 每次加法前按剩余额度限制增量，防止整数溢出。即使用量封顶也要推进所有有效键的基线。之后调高额度不会恢复先前超额的部分。
-- 在已校准的套餐中，单键消失时不扣减用量。首次出现、消失后重现、身份变化或计数回退的键只建基线，并标记可能漏计。其余连续键照常累加。
+- 在已校准的套餐中，单键消失时不扣减用量。首次出现、消失后重现、身份变化或计数回退的键只建基线，并标记可能漏计。仅当旧键全部连续，新增键全为零且没有归属冲突或未识别计数时，新增键不触发漏计提示。已有提示不会因此清除。其余连续键照常累加。
 - 整次采样失败时不推进基线。同周期恢复后只对连续键补差一次。重复或早于该套餐最近采样时间的读数不再结算。
 
 ### 重置边界
 
 [Cycle](../Sources/QuotaCore/Cycle.swift) 按套餐时区和原定日期分别计算相邻两个月的重置时刻。周期左闭右开，按真实秒数计算剩余比例。短月取月末，次月恢复原设日期。夏令时缺失的时刻取下一个有效时刻，重复时刻取第一次。
 
-控制器为最近的重置时刻安排采样，以约 3 秒的容差标记边界请求或刚跨过边界的查询。账本还会逐套餐检查样本是否落在该套餐新周期开始后的前 30 秒内，避免用一个套餐的定时器替另一个套餐确认重置。
+[重置调度](../Sources/SurgeQuota/ResetSchedule.swift) 保留各套餐的重置时刻。采样失败进入退避后，仍为尚未到期的套餐按时安排采样。唤醒时只排除睡眠中已经错过的时刻。
+
+通常在重置后 3 秒内开始查询或取得跨期快照时匹配该时刻。如果重置前已经读到计数，但解析、保存等后续操作占用了采样时段，结束后立即补采。补采失败或进入睡眠就取消这次机会。账本逐套餐核对重置时刻，样本必须落在对应新周期的前 30 秒内。
 
 - 有效边界样本为到期套餐建立新基线，已校准过的套餐从零开始新周期并重置提醒记录。跨越边界的差值无法可靠拆分，整段不计入新周期。
 - 睡眠、离线或查询失败导致错过边界时，以恢复后的首个有效样本重建基线。受影响的套餐标记可能漏计，暂停展示余额和发送提醒，直到重新校准或下次采到有效重置边界。从未校准的套餐仍需用户确认初始用量。其他套餐独立结算。
@@ -79,11 +87,26 @@ Surge Quota 用 Swift 6、SwiftPM、AppKit 和 SwiftUI 构建。应用从本机 
 
 [StateFile](../Sources/QuotaCore/StateFile.swift) 在 `~/Library/Application Support/Surge Quota/` 下使用 `.instance` 锁限制并发写入。目录和文件创建权限分别为 `0700` 和 `0600`。`state.json` 是带版本的明文文件，包含设置、用户确认的名称与匹配规则、本期用量、采样时间、不透明基线和提醒状态。写入同目录临时文件，完成同步后原子替换。加载时检查权限、格式和账本一致性，损坏或无法识别的文件不会被静默覆盖。
 
+旧版账本继续使用格式 1。缺失写入开关按关闭处理，旧异常标记没有详细原因时显示通用提示。写入前按套餐核对编辑版本与草稿周期，普通采样不改变编辑版本。设置窗口关闭会取消所属的导入和读取任务、卸载视图。旧编辑器的延迟回调不能结束新会话。降额按最新样本检查截断确认。其他套餐的有效边界样本在校准或导入时也按原规则结算。
+
 ## 4. 刷新和系统集成
 
-- [动态刷新](../Sources/QuotaCore/RefreshRate.swift) 只合计已归属代理的上下行速率。空闲时目标间隔为 60 秒，达到 1,000,000 字节/秒时切为 5 秒，高速且面板展开时为 1 秒。连续低于阈值 15 秒后恢复低频。展开面板会请求刷新，常规查询不重叠。实际间隔受 CLI 耗时和失败重试影响。
-- **子进程**　累计查询默认超时 8 秒，输出上限 16 MiB。最多一个监听进程，逐行解析，单帧上限 2 MiB，收到完整行后等待下一帧的时限为 60 秒。断流后退避重连，退出时仅回收自身子进程。标准输出在内存解析，标准错误丢弃。
+- [动态刷新](../Sources/QuotaCore/RefreshRate.swift) 空套餐不启动后台采样和监听。首次手动选择节点时按需查询。定时采集只合计已归属代理的上下行速率。空闲时目标间隔为 60 秒，达到 1,000,000 字节/秒时切为 5 秒，高速且面板展开时为 1 秒。连续低于阈值 15 秒后恢复低频。展开面板会请求刷新，常规查询不重叠。实际间隔受 CLI 耗时和失败重试影响。
+- **子进程**　累计查询默认超时 8 秒，输出上限 16 MiB。最多一个监听进程，逐行解析，单帧上限 2 MiB，收到完整行后等待下一帧的时限为 60 秒。监听同时等待输出和取消管道，按剩余时限休眠。断流后退避重连，退出时仅回收自身子进程。标准输出在内存解析，标准错误丢弃。
 - **系统集成**　应用使用 `NSStatusItem` 显示菜单栏。应用在用户启用提醒时申请[通知权限](https://developer.apple.com/documentation/usernotifications/asking-permission-to-use-notifications)，通过 [SMAppService](https://developer.apple.com/documentation/servicemanagement/smappservice) 管理登录启动。提醒按套餐、周期和类型去重，同时越过多个阈值时只发送优先级最高的一条，并记录所有已触发类型。
+
+### Agent CLI
+
+Use the executable path copied from Settings → General as a single argument. No separate installation or PATH changes are needed. For the default app location, a read looks like this.
+
+```sh
+"/Applications/Surge Quota.app/Contents/MacOS/SurgeQuota" status --json
+```
+
+- Exit 0 means success. Read one JSON object from stdout. Version 1 has `version`, `ok` and, on query, `source` (live or disk), `stale` and `plans`. Entries contain `id` (UUID), `name`, `unit`, `quotaBytes`, `resetAt`, `uncertain` and optional `usedBytes`, `remainingBytes`, `sampledAt`, `reason` and `token`. Times are ISO 8601. Missing usage is unknown. Zero is a valid reading. Check timestamps and warnings before use. Disk snapshots are always stale.
+- With the GUI running and local writes enabled, choose a plan by UUID. Run `calibrate <UUID> --used <decimal> --unit GiB` or substitute `--remaining` and/or `GB`. Send that entry’s token as one line via stdin. Never log it or pass it in argv. Use `--confirm-zero` only for an intentional zero used amount. This sets an absolute reading at a fresh local sample.
+- Tokens are in-memory concurrency checks, valid for at most 120 seconds. They can expire earlier on eviction, edits, reset, disabling writes, sleep or restart. Any process with the same user ID can query and, if enabled, calibrate. No subscription fetches or direct file writes are available.
+- On failure, exit 1 and inspect `error`. For `busy`, `stale` or `outcomeUnknown`, query again and verify the latest state before deciding whether to proceed. Never blindly retry a write. If the running app cannot answer, the CLI fails without using an old disk snapshot.
 
 ## 5. 开发验证
 

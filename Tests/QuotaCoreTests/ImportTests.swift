@@ -67,7 +67,7 @@ final class ImportTests: XCTestCase {
         var after = sample
         after.date.addTimeInterval(1)
         after.counters["key"]?.total += 2
-        let read = try await journal.record(after, revision: saved.revision, boundary: false)
+        let read = try await journal.record(after, revision: saved.revision, boundary: nil)
         XCTAssertEqual(read?.state.ledger.accounts[one.id]?.used, 27)
         XCTAssertEqual(try file.load().ledger.plans.count, 2)
     }

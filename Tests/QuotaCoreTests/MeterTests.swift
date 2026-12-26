@@ -19,3 +19,15 @@ final class MeterTests: XCTestCase {
         XCTAssertNil(Meter(plan: Plan(), state: state, now: now).ratio)
     }
 }
+
+extension MeterTests {
+    func testPanelAndCalibrationUseTheSamePrecisionAndUnit() {
+        for unit in [VolumeUnit.gb, .gib] {
+            for bytes in [0, 1, unit.bytes * 6 / 1000, unit.bytes / 4, 1000 * unit.bytes, Int64.max] {
+                let number = QuotaText.volume(bytes, unit: unit)
+                XCTAssertEqual(Amount.display(bytes, in: unit), number + " " + unit.rawValue)
+                if bytes > 0 && bytes < unit.bytes / 100 { XCTAssertEqual(number, "<0.01") }
+            }
+        }
+    }
+}

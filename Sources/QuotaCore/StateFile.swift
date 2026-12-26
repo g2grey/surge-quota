@@ -24,9 +24,40 @@ public final class StateFile: Sendable {
     private let filename = "state.json"
     private let maxSize = 32 * 1024 * 1024
 
-    public init(directory: URL) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
+    public convenience init(directory: URL) throws {
+        try self.init(directory: directory, reading: false)
+    }
+
+    /// No mkdir, lock-file creation, or fallback to a stale snapshot while the app owns the ledger.
+    public static func readOnly(directory: URL) throws -> AppState {
+        let file = try StateFile(directory: directory, reading: true)
+        let state = try file.load()
+        guard probe(file.lock) else { throw StorageError.locked }
+        return state
+    }
+
+    // Release immediately both before and after decoding so a slow read never holds up launch.
+    private static func probe(_ descriptor: Int32) -> Bool {
+        flock(descriptor, LOCK_SH | LOCK_NB) == 0 && flock(descriptor, LOCK_UN) == 0
+    }
+
+    // A CLI probe can briefly hold a shared lock. Give it time to finish, but
+    // never proceed without exclusive ownership or wait indefinitely on another GUI.
+    static func claimOwner(_ descriptor: Int32, wait: () -> Void = { usleep(5_000) }) -> Bool {
+        var retries = 5
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK, retries > 0 else { return false }
+            retries -= 1
+            wait()
+        }
+        return true
+    }
+
+    private init(directory: URL, reading: Bool) throws {
+        if !reading {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
         let dir = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard dir >= 0 else { throw StorageError.unsafe }
         var info = stat()
@@ -34,14 +65,15 @@ public final class StateFile: Sendable {
             close(dir)
             throw StorageError.unsafe
         }
-        let lockFD = openat(dir, ".instance", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        let flags = reading ? O_RDONLY : O_RDWR | O_CREAT
+        let lockFD = openat(dir, ".instance", flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
         guard lockFD >= 0, fstat(lockFD, &info) == 0, info.st_uid == geteuid(),
               info.st_nlink == 1, info.st_mode & S_IFMT == S_IFREG else {
             if lockFD >= 0 { close(lockFD) }
             close(dir)
             throw StorageError.unsafe
         }
-        guard flock(lockFD, LOCK_EX | LOCK_NB) == 0 else {
+        guard reading ? Self.probe(lockFD) : Self.claimOwner(lockFD) else {
             close(lockFD)
             close(dir)
             throw StorageError.locked
@@ -70,6 +102,9 @@ public final class StateFile: Sendable {
         guard input >= 0 else { throw StorageError.unsafe }
         let stream = FileHandle(fileDescriptor: input, closeOnDealloc: true)
         defer { try? stream.close() }
+        var info = stat()
+        guard fstat(input, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == geteuid(), info.st_nlink == 1 else { throw StorageError.unsafe }
         do {
             guard let data = try stream.read(upToCount: maxSize + 1), data.count <= maxSize else {
                 throw StorageError.invalid

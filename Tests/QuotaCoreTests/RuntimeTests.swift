@@ -39,6 +39,7 @@ final class RuntimeTests: XCTestCase {
         let dir = temporary()
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = try StateFile(directory: dir)
+        defer { withExtendedLifetime(store) {} }
         var state = try store.load()
         state.options.style = .stacked
         try store.save(state)
@@ -46,6 +47,28 @@ final class RuntimeTests: XCTestCase {
         XCTAssertThrowsError(try StateFile(directory: dir))
         let mode = try FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent("state.json").path)
         XCTAssertEqual((mode[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+    }
+
+    func testOwnerRetriesTransientProbeButNeverDisplacesWriter() throws {
+        let dir = temporary()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent(".instance").path
+        let reader = open(path, O_RDWR | O_CREAT, 0o600)
+        let writer = open(path, O_RDWR)
+        defer { close(reader); close(writer) }
+        XCTAssertEqual(flock(reader, LOCK_SH | LOCK_NB), 0)
+        var retries = 0
+        XCTAssertTrue(StateFile.claimOwner(writer) {
+            retries += 1
+            // Release a real probe exactly between attempts, without scheduling a timer.
+            XCTAssertEqual(flock(reader, LOCK_UN), 0)
+        })
+        XCTAssertEqual(retries, 1)
+        retries = 0
+        XCTAssertFalse(StateFile.claimOwner(reader) { retries += 1 })
+        XCTAssertEqual(retries, 5)
+        XCTAssertFalse(StateFile.claimOwner(-1) { XCTFail("unexpected retry for bad descriptor") })
     }
 
     func testPreservesCorruptOrFutureState() throws {

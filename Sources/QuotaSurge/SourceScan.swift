@@ -1,6 +1,22 @@
 import Foundation
 import QuotaCore
 
+/// Local review only. Never expose the URL to the UI or persist a source fingerprint.
+public struct ProviderSource: Sendable, Equatable {
+    public let host: String
+    let planID: UUID
+    fileprivate let quota: Int64
+    fileprivate let sourceID: String
+    fileprivate let membership: String
+}
+
+public struct ProviderReading: Sendable {
+    public let used: Int64
+    public let overLimit: Bool
+    public let expiresAt: Date?
+    public let anchor: Sample
+}
+
 /// A scan lives for one operation. Links and node names never cross into the ledger.
 struct SourceScan: Sendable {
     private struct Group {
@@ -65,12 +81,23 @@ struct SourceScan: Sendable {
     private let nodes: [Node]
     private let counters: [String:Counter]
     private let sources: [Source]
+    private let duplicateGroups: Set<String>
     var candidates: [ImportCandidate] { sources.map(\.preview) }
 
     init(section: String, nodes: [Node], counters: [String:Counter] = [:]) {
         self.nodes = nodes
         self.counters = counters
-        let groups = section.split(whereSeparator: \.isNewline).compactMap(Group.init)
+        let lines = section.split(whereSeparator: \.isNewline)
+        var declared = Set<String>()
+        var duplicates = Set<String>()
+        for line in lines {
+            guard let equal = line.firstIndex(of: "=") else { continue }
+            let name = line[..<equal].trimmingCharacters(in: .whitespaces)
+            guard !name.hasPrefix("#"), !name.hasPrefix("//"), !name.hasPrefix(";") else { continue }
+            if !declared.insert(name).inserted { duplicates.insert(opaqueID(name)) }
+        }
+        duplicateGroups = duplicates
+        let groups = lines.compactMap(Group.init)
         let grouped = Dictionary(grouping: groups, by: \.path)
         var seen = Set<String>()
         var found = [Source]()
@@ -176,6 +203,45 @@ struct SourceScan: Sendable {
     }
 
     typealias Fetch = @Sendable (URL) async throws -> SubscriptionResponse
+
+    /// A saved group ID identifies its name, not the original URL. Require the
+    /// *current* source to cover exactly this plan and review its host before GET.
+    func provider(for id: UUID, plans: [Plan], hashes: [String:String] = [:]) throws -> ProviderSource {
+        guard let plan = plans.first(where: { $0.id == id }), plan.nodeIDs.isEmpty, plan.prefixes.isEmpty,
+              !plan.groupIDs.isEmpty, plan.groupIDs.isDisjoint(with: duplicateGroups),
+              let source = sources.first(where: { $0.preview.plan.groupIDs == plan.groupIDs }),
+              !source.members.isEmpty, let url = source.url, let host = url.host(percentEncoded: true),
+              !host.contains("%") else { throw ImportError.mismatch }
+
+        let selected = nodes.filter { !plan.groupIDs.isDisjoint(with: $0.groups.keys) }
+        let actual = Ownership(plans: plans, nodes: nodes).owners
+        let others = Set(sources.filter { $0.preview.id != source.preview.id }.flatMap { $0.preview.plan.groupIDs })
+        // An explicit node on another plan can silently take precedence over
+        // this group without creating a conflict in the normal metering rules.
+        guard selected.allSatisfy({ actual[$0.id] == id && others.isDisjoint(with: $0.groups.keys) })
+        else { throw ImportError.conflict }
+        // A GET can create a counter. Bind the source to node identities here,
+        // and start checking individual direction keys from the reply's anchor.
+        let identities = selected.map { node in
+            let groups = plan.groupIDs.intersection(node.groups.keys).sorted()
+            return ([node.id, hashes[node.name] ?? ""] + groups).joined(separator: ":")
+        }
+        let membership = opaqueID(identities.sorted().joined(separator: "\u{0}"))
+        return ProviderSource(host: host, planID: id, quota: plan.quota,
+                              sourceID: source.preview.id, membership: membership)
+    }
+
+    func providerUsage(_ source: ProviderSource, fetch: Fetch) async throws
+        -> (used: Int64, overLimit: Bool, expiresAt: Date?) {
+        guard let current = sources.first(where: { $0.preview.id == source.sourceID }),
+              let url = current.url else { throw ImportError.changedSource }
+        try Task.checkCancellation()
+        let payload = try await Self.payload(url, fetch: fetch)
+        try Task.checkCancellation()
+        guard current.members.isSubset(of: payload.names), payload.quota == source.quota,
+              let used = payload.used else { throw ImportError.mismatch }
+        return (used, payload.overLimit, try payload.activeExpiry(at: Date()))
+    }
 
     func readUsage(_ ids: Set<String>, fetch: Fetch) async throws -> [ImportCandidate] {
         let selected = sources.filter { ids.contains($0.preview.id) }

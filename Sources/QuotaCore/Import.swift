@@ -43,7 +43,7 @@ extension Ledger {
     /// Check each binding independently. Explicit nodes must never take over a different
     /// plan's prefix/group, even though the regular manual editor supports that override.
     mutating func addPlans(_ additions: [ImportSelection], sample: Sample, now: Date,
-                           reminders: Reminders) throws -> [Notice] {
+                           reminders: Reminders, boundary: Date? = nil) throws -> [Notice] {
         guard !additions.isEmpty else { throw ImportError.conflict }
         let old = Ownership(plans: plans, nodes: sample.nodes)
         var taken = Set(old.owners.keys).union(old.conflicts)
@@ -65,7 +65,7 @@ extension Ledger {
         var draft = self
         var events = [Notice]()
         for item in additions {
-            events += try draft.save(item.plan, used: item.used, sample: sample, now: now, reminders: reminders)
+            events += try draft.save(item.plan, used: item.used, sample: sample, now: now, reminders: reminders, boundary: boundary)
         }
         self = draft
         return events

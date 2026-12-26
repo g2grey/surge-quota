@@ -79,7 +79,16 @@ public struct Options: Codable, Equatable, Sendable {
     public var style: MenuStyle = .progress
     public var reminders = Reminders()
     public var login = false
+    public var cliWrite = false
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        style = try fields.decode(MenuStyle.self, forKey: .style)
+        reminders = try fields.decode(Reminders.self, forKey: .reminders)
+        login = try fields.decode(Bool.self, forKey: .login)
+        cliWrite = try fields.decodeIfPresent(Bool.self, forKey: .cliWrite) ?? false
+    }
 }
 
 public struct Notice: Sendable, Equatable {

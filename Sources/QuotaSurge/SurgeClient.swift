@@ -19,8 +19,8 @@ public struct SurgeClient: Sendable {
         self.reader = SnapshotReader(process: cli)
     }
 
-    public func sample() async throws -> Sample {
-        try await reader.read()
+    public func sample(forceMapping: Bool = false) async throws -> Sample {
+        try await reader.read(forceMapping: forceMapping)
     }
 
     public func prepareImport(_ selections: [ImportSelection]) async throws -> Sample {
@@ -29,7 +29,7 @@ public struct SurgeClient: Sendable {
         return sample
     }
 
-    /// Only called from the explicit import UI. Never inspect profile text on a sampling timer.
+    /// Only for import and provider review. Never inspect profile text on a sampling timer.
     private func groupSection() async throws -> String {
         let data = try await process.dump(["profile", "section", "get", "Proxy Group"])
         guard let text = String(data: data, encoding: .utf8) else { throw SurgeError.incompatible }
@@ -59,6 +59,40 @@ public struct SurgeClient: Sendable {
         // A standalone profile can have observed proxies but no Proxy Group section.
         let section = sample.nodes.allSatisfy { $0.groups.isEmpty } ? "" : try await groupSection()
         return SourceScan(section: section, nodes: sample.nodes, counters: sample.counters)
+    }
+
+    /// No network access. The user reviews the current host before authorizing a request.
+    public func providerSource(for id: UUID, plans: [Plan]) async throws -> ProviderSource {
+        try await providerSnapshot(for: id, plans: plans).source
+    }
+
+    public func readProvider(_ source: ProviderSource, plans: [Plan]) async throws -> ProviderReading {
+        let current = try await providerSnapshot(for: source.planID, plans: plans)
+        guard current.source == source else { throw ImportError.changedSource }
+        let usage = try await current.scan.providerUsage(source, fetch: fetchSubscription)
+        // Don't bill local traffic from before the reply a second time.
+        let anchor = try await prepareCalibration(source, plans: plans)
+        guard usage.expiresAt.map({ $0 > Date() }) ?? true else { throw ImportError.unavailable }
+        return ProviderReading(used: usage.used, overLimit: usage.overLimit, expiresAt: usage.expiresAt, anchor: anchor)
+    }
+
+    public func prepareCalibration(_ source: ProviderSource, plans: [Plan]) async throws -> Sample {
+        let current = try await providerSnapshot(for: source.planID, plans: plans)
+        guard current.source == source else { throw ImportError.changedSource }
+        return current.sample
+    }
+
+    private func providerSnapshot(for id: UUID, plans: [Plan]) async throws
+        -> (source: ProviderSource, scan: SourceScan, sample: Sample) {
+        guard let plan = plans.first(where: { $0.id == id }), !plan.groupIDs.isEmpty,
+              plan.nodeIDs.isEmpty, plan.prefixes.isEmpty else { throw ImportError.mismatch }
+        let (sample, catalog) = try await reader.snapshot(forceMapping: true, verifying: plan.groupIDs)
+        guard plan.groupIDs.isDisjoint(with: catalog.ambiguousGroups),
+              plan.groupIDs.isSubset(of: catalog.groupNames.map(opaqueID)) else { throw ImportError.mismatch }
+        let scan = try await linkScan(sample)
+        let source = try scan.provider(for: id, plans: plans, hashes: catalog.hashes)
+        try Task.checkCancellation()
+        return (source, scan, sample)
     }
 
     public func readLink(_ link: String) async throws -> (rows: [ImportCandidate], nodes: [Node]) {
@@ -159,6 +193,7 @@ private struct Catalog: Sendable {
     var nodes = [String:Node]()
     var hashes = [String:String]()
     var ambiguous = Set<String>()
+    var ambiguousGroups = Set<String>()
     var groupNames: Set<String>
 
     init(_ groups: PolicyGroups) {
@@ -188,6 +223,13 @@ private struct Catalog: Sendable {
                     nodes[name, default: Node(id: opaqueID(name), name: name)].groups[groupID] = group
                 }
             }
+        }
+        // Filtering unusable leaves is fine for incremental metering. A provider
+        // reading, however, must be attributable to the entire external group.
+        for (name, members) in groups.map where members.contains(where: {
+            $0.isGroup || ambiguous.contains($0.name) || groupNames.contains($0.name)
+        }) {
+            ambiguousGroups.insert(opaqueID(name))
         }
     }
 }
@@ -224,13 +266,21 @@ private struct Mapping: Sendable {
         }
     }
 
-    func sample(_ totals: Totals, at date: Date) throws -> Sample {
+    func sample(_ totals: Totals, at date: Date, verifying groups: Set<String>) throws -> Sample {
         if !totals.result.isEmpty && names.isEmpty { throw SurgeError.incompatible }
         var nodes = catalog.nodes
         var counters = [String:Counter]()
         var unknown = 0
         for (key, record) in totals.result {
             guard let name = names[key], record.displayName == nil || record.displayName == name else {
+                // Do not let an unrelated unknown key disable provider reads for every plan.
+                if !groups.isEmpty {
+                    for case let hint? in [names[key], record.displayName] {
+                        if let node = nodes[hint], !groups.isDisjoint(with: node.groups.keys) {
+                            throw ImportError.mismatch
+                        }
+                    }
+                }
                 unknown += 1
                 continue
             }
@@ -258,6 +308,10 @@ private actor SnapshotReader {
     init(process: CLIProcess) { self.process = process }
 
     func read(forceMapping: Bool = false) async throws -> Sample {
+        try await snapshot(forceMapping: forceMapping).0
+    }
+
+    func snapshot(forceMapping: Bool, verifying groups: Set<String> = []) async throws -> (Sample, Catalog) {
         let data = try await process.dump(["--raw"] + command)
         let sampleTime = Date()
         let totals: Totals = try decode(data)
@@ -272,6 +326,6 @@ private actor SnapshotReader {
             cache = mapping
         }
         try Task.checkCancellation()
-        return try mapping.sample(totals, at: sampleTime)
+        return (try mapping.sample(totals, at: sampleTime, verifying: groups), mapping.catalog)
     }
 }

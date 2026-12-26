@@ -8,7 +8,7 @@ See how much data each Surge plan has left in your Mac’s menu bar. Click for a
 
 ![Three menu bar styles and the detail panel. North has 80% left, Lake 28% and Pine 60%.](docs/images/overview-en.png)
 
-Lake has 28% of its data left with 35% of its billing cycle to go. Its orange bar falls short of the vertical time marker, so usage is ahead of pace. All examples use fictional plans.
+Lake has 28% of its data left with 35% of its billing cycle to go. Its orange bar falls short of the vertical time marker, so usage is ahead of pace. The screenshots show fictional plans in version 1.0.0.
 
 - See up to three plans in the menu bar and all of them in the panel. Each has its own allowance, unit, reset day, time and time zone.
 - Import several plans from the active profile, paste a subscription link or add a plan manually. Adjust usage with either the amount used or the balance.
@@ -18,7 +18,7 @@ Surge Quota is an independent open-source project unaffiliated with Surge. Insta
 
 ## Install
 
-The app targets **Apple silicon** and **macOS 14 or later**. It uses the command-line tool bundled with Surge Mac. Testing so far covers macOS 27.3.1 with Surge Mac 6.13.1. Other combinations remain unverified.
+The app targets **Apple silicon** and **macOS 14 or later**. It uses the command-line tool bundled with Surge Mac. Version 1.0.0 was tried on macOS 27.3.1 with Surge Mac 6.13.1. Other combinations remain unverified.
 
 1. In the repository’s **Releases**, look for the app archive ending in `-arm64.zip` and its matching `.zip.sha256` file. If no app archive is available, [build from source](#build-from-source). The automatic `Source code (zip)` archive contains source files only.
 2. Save both files in one folder. Open Terminal in that folder and verify the checksum. Replace the example filename with the one you downloaded. Expect `OK`. Stop if verification fails.
@@ -49,6 +49,10 @@ If no independent sources appear, try **Paste Link → Read Subscription**. When
 
 Change the menu bar style, alert thresholds and login behavior in **Settings → General**. Alerts and launch at login are off by default.
 
+**Check an existing plan** · Choose **Adjust → More options…**. For a plan bound to one independent subscription in the active profile, review the current host, click **Fetch usage**, check the difference and choose **Apply reading**. Each fetch contacts just that provider. For expired links, ambiguous assignments or different allowances, enter usage manually.
+
+**Local agents** · Choose **Settings → General → Copy executable path**. The built-in [Agent CLI](docs/DEVELOPMENT.md#agent-cli) needs no installation. It can query usage by default. Enabling writes lets other processes running as your macOS user calibrate usage too.
+
 ## Usage and privacy
 
 Surge Quota estimates usage for **monthly plans with a 1× traffic rate**. It adds uploads and downloads proxied by this Mac, including gateway traffic, and excludes direct connections. Other devices using a subscription independently, per-proxy multipliers and provider billing rules can cause differences. **Use your provider’s figures for billing.** Lowering a plan’s allowance clips recorded usage to the new limit. Raising the limit later cannot restore the excess.
@@ -62,7 +66,7 @@ Surge Quota requires no account. Routine metering never contacts your provider o
 | No plans or usage on import | Only the active profile is scanned. Mixed-source groups cannot be bound automatically. Overlaps with existing plans skip the entire row. Links must return a recognizable Surge profile or proxy list. For expiring links, redirects or missing usage fields, enter values or add a plan manually. |
 | Readings update slowly | The idle interval is about 60 seconds. At 1 MB/s or more across assigned proxies it drops to about 5 seconds, or 1 second with the panel open. It returns to idle after 15 seconds below the threshold. Click Refresh in the panel to check now. |
 | `—` or “Set starting usage” | Enter the current reading. If the Mac slept through a reset or sampling stopped, the app avoids assigning the entire gap to the new cycle. |
-| `!` or “Check usage” | Open the panel for details. Check proxy assignments or adjust usage. If only the live stream is unavailable, periodic sampling can continue. |
+| `!` or “Check usage” | Open the panel for details. Resolve proxy conflicts in Matching. For a counter gap, check the current reading. If only the live stream is unavailable, periodic sampling can continue. |
 | `Ⅱ` | Check that Surge is running, check the last sample time and click **Retry**. |
 
 **Update or roll back** · Quit the app and keep the old copy and a backup of `~/Library/Application Support/Surge Quota/`. All copies under the same macOS account share the ledger. Before rolling back, save the latest data and check format compatibility. Restoring a backup may lose subsequent usage.

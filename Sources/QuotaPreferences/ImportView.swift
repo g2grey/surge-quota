@@ -5,6 +5,7 @@ enum ImportMethod { case local, link }
 
 struct ImportView: View {
     @ObservedObject var model: PreferencesModel
+    let session: EditorSession
     let method: ImportMethod
     let finish: @MainActor () -> Void
 
@@ -50,19 +51,14 @@ struct ImportView: View {
             footer
         }
         .onAppear {
-            model.isEditing = true
-            model.cancelImport = {
-                let pending = task
-                cancel()
+            guard model.editor === session, session.cancelImport == nil else { return }
+            session.cancelImport = { [task = $task, input = $input] in
+                input.wrappedValue = ""
+                let pending = task.wrappedValue
+                pending?.cancel()
                 return pending
             }
             if method == .local { scan() } else { focusLink = true }
-        }
-        .onDisappear {
-            model.isEditing = false
-            model.cancelImport = nil
-            task?.cancel()
-            input = ""
         }
     }
 
@@ -214,6 +210,7 @@ struct ImportView: View {
 
     private func validation(_ row: ImportDraft) -> String? {
         guard row.selected else { return nil }
+        if row.staleReading() { return PlanDraft.staleMessage }
         let others = selected.filter { $0.id != row.id }.map { $0.draft.value }
         if row.overlaps(others, nodes: model.nodes) {
             return tr("所选套餐节点重叠，请只选其中一个", "Overlapping proxies. Select only one plan.")
@@ -254,15 +251,12 @@ struct ImportView: View {
     }
 
     private func cancel() {
-        input = ""
-        model.cancelImport = nil
         guard !saving else { return }
-        task?.cancel()
         finish()
     }
 
     private func run(_ operation: @escaping @MainActor () async throws -> Void) {
-        guard !busy else { return }
+        guard !busy, model.editor === session else { return }
         error = nil
         task = Task {
             defer { task = nil; saving = false }
@@ -277,9 +271,9 @@ struct ImportView: View {
         }
     }
 
-    private func populate(_ sources: [ImportCandidate]) {
+    private func populate(_ sources: [ImportCandidate], at date: Date = Date()) {
         rows = sources.map { source in
-            var row = ImportDraft(source)
+            var row = ImportDraft(source, at: date)
             if reasonToSkip(row) != nil { row.selected = false }
             return row
         }
@@ -297,21 +291,23 @@ struct ImportView: View {
         let url = input.trimmingCharacters(in: .whitespacesAndNewlines)
         input = ""
         run {
+            let started = Date()
             let sources = try await model.onReadLink(url)
             try Task.checkCancellation()
             guard !sources.isEmpty else { throw ImportError.mismatch }
-            populate(sources)
+            populate(sources, at: started)
         }
     }
 
     private func fetch() {
         let ids = toRead
         run {
+            let started = Date()
             let updates = try await model.onReadUsage(ids)
             try Task.checkCancellation()
             for i in rows.indices where ids.contains(rows[i].id) {
                 if let update = updates.first(where: { $0.id == rows[i].id }) {
-                    rows[i].apply(update)
+                    rows[i].apply(update, at: started)
                 } else {
                     rows[i].failed = true
                 }
@@ -321,6 +317,11 @@ struct ImportView: View {
 
     private func save() {
         let batch = selections
+        guard !batch.isEmpty, batch.count == selected.count else {
+            error = selected.contains { $0.staleReading() } ? PlanDraft.staleMessage
+                : tr("请核对已选套餐", "Check the selected plans")
+            return
+        }
         saving = true
         run {
             try await model.onImport(batch)

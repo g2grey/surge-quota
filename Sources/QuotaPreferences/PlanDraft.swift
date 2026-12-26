@@ -1,47 +1,41 @@
 import Foundation
 import QuotaCore
 
-/// Keep text editing separate from the ledger. Ten decimal places resolve one
-/// byte in both units, even after toggling units several times.
-enum Amount {
-    static func bytes(_ input: String, factor: Int64) -> Int64? {
-        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, text.utf8.count <= 28,
-              text.utf8.allSatisfy({ (48...57).contains($0) || $0 == 46 }),
-              text.contains(where: \.isNumber), text.filter({ $0 == "." }).count <= 1,
-              let decimal = Decimal(string: text, locale: Locale(identifier: "en_US_POSIX")) else { return nil }
-        var product = decimal * Decimal(factor)
-        var rounded = Decimal()
-        NSDecimalRound(&rounded, &product, 0, .plain)
-        guard rounded >= 0, rounded <= Decimal(Int64.max),
-              rounded != 0 || decimal == 0 else { return nil }
-        return NSDecimalNumber(decimal: rounded).int64Value
-    }
-
-    static func text(_ bytes: Int64, factor: Int64, places: Int = 10) -> String {
-        var amount = Decimal(bytes) / Decimal(factor)
-        var result = Decimal()
-        NSDecimalRound(&result, &amount, places, .plain)
-        return NSDecimalNumber(decimal: result).stringValue
-    }
-
-    static func display(_ bytes: Int64, in unit: VolumeUnit) -> String {
-        let number = text(bytes, factor: unit.bytes, places: 2)
-        return "\(bytes > 0 && number == "0" ? "<0.01" : number) \(unit.rawValue)"
-    }
-}
-
 struct PlanDraft: Equatable {
     var plan: Plan
     var limit: String
     var prefixes: String
-    var reading = ""
+    private var input = ""
+    private var readingStarted: Date?
+    var reading: String {
+        get { input }
+        set { setReading(newValue, at: Date()) }
+    }
     private(set) var remaining = false
 
     init(_ plan: Plan) {
         self.plan = plan
         limit = plan.quota > 0 ? Amount.text(plan.quota, factor: plan.unit.bytes) : ""
         prefixes = plan.prefixes.joined(separator: ", ")
+    }
+
+    /// A format or unit change must not make an old reading look current.
+    mutating func setReading(_ value: String, at date: Date) {
+        if input.isEmpty { readingStarted = date }
+        if value.isEmpty { readingStarted = nil }
+        input = value
+    }
+
+    func staleReading(at now: Date = Date(), day: Int? = nil) -> Bool {
+        guard let readingStarted else { return false }
+        var schedule = plan
+        if let day { schedule.day = day }
+        return Cycle(plan: schedule, at: readingStarted) != Cycle(plan: schedule, at: now)
+    }
+
+    static var staleMessage: String {
+        tr("已跨过重置时间，请清空用量后重新填写或返回重新读取。",
+           "A new cycle started. Clear and re-enter usage or go back and fetch it again.")
     }
 
     var value: Plan {
@@ -59,6 +53,17 @@ struct PlanDraft: Equatable {
     var used: Int64? {
         guard let entry = Amount.bytes(reading, factor: plan.unit.bytes), entry <= value.quota else { return nil }
         return remaining ? value.quota - entry : entry
+    }
+
+    func allowanceWarning(previous: Int64?, changedCycle: Bool) -> String? {
+        guard !changedCycle, let previous, value.quota < previous else { return nil }
+        if let used {
+            let amount = Amount.display(used, in: plan.unit)
+            return tr("新额度低于本期已用量。保存后将用新读数 \(amount) 覆盖本期已用量，调高额度也无法恢复原值。",
+                      "The new allowance is below current usage. Saving replaces this cycle’s usage with \(amount). Raising the allowance cannot restore the previous value.")
+        }
+        return tr("新额度低于本期已用量，超出部分将被截断。再次调高额度无法恢复原值。",
+                  "This allowance is below current usage. Any excess will be permanently discarded.")
     }
 
     var validationError: String? {

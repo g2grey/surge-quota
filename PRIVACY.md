@@ -6,15 +6,23 @@ Surge Quota 在你的 Mac 上估算套餐用量。无需账号，没有项目后
 
 ## 读取哪些数据
 
-应用通过本机 `surge-cli` 读取策略组、节点和分节点流量统计。累计上传和下载字节用于计量，实时速率用于调整刷新频率。导入时还会按需读取当前配置的策略组段，在内存中识别订阅来源。应用不会修改 Surge 配置、切换代理或清空统计。
+应用通过本机 `surge-cli` 读取策略组、节点和分节点流量统计。累计上传和下载字节用于计量，实时速率用于调整刷新频率。导入或核对已绑定套餐时还会按需读取当前配置的策略组段，在内存中识别订阅来源。应用不会修改 Surge 配置、切换代理或清空统计。
 
 ## 何时访问订阅
 
-只有点击「读取所选额度和用量」或在粘贴链接后点击「读取订阅」，应用才会向相应地址发送 HTTPS GET 请求。每次读取只访问所选来源，不在后台轮询。你也可以跳过读取，手动填写额度和用量。
+只有点击「读取所选额度和用量」、粘贴链接后点击「读取订阅」，或核对单个套餐时点击「读取用量」，应用才会向相应地址发送 HTTPS GET 请求。每次读取只访问所选来源，不在后台轮询。你也可以跳过读取，手动填写额度和用量。
 
 - 订阅服务器能看到请求的出口 IP、请求路径及查询参数，其中可能包含访问令牌。请只读取可信来源。当前版本固定发送 `User-Agent: Surge Mac/6.13.1`，该值不反映本机实际安装的 Surge 版本。
 - 应用使用临时会话，禁用 URL 缓存、Cookie 和凭据存储，拒绝重定向，不访问响应中列出的其他链接。
 - 应用最多读取 4 MiB 的 UTF-8 Surge 配置或节点列表，用节点名匹配本机代理。若响应提供 `Subscription-Userinfo` 或 `Profile-Title`，应用会尝试提取额度、已用量或建议名称。保存前可以修改。
+
+核对已有套餐时，应用先在本机查找当前订阅来源，仅显示主机名。组名相同不代表订阅地址一直没变。请先核对来源。读取后可放弃应用读数，已经发出的请求无法撤回。
+
+## 本机命令行
+
+同一 macOS 用户下的进程默认可以查询套餐 ID、名称、额度、用量、采样及重置时间、读数状态。应用运行时通过用户私有目录中的 Unix 套接字通信，不开放网络端口。退出后只能查询磁盘快照。结果中不含节点、匹配规则、订阅地址或凭据。
+
+「允许本机命令行写入」默认关闭。开启后，**该用户下的任意程序**都可以获取短期操作令牌并校准本地用量。令牌用于防止过期写入和重复提交，仅保留在应用内存中。关闭开关会使这些令牌失效。请勿将命令输出贴入日志或公开反馈。
 
 ## 账本和通知
 
@@ -36,7 +44,9 @@ Surge Quota 在你的 Mac 上估算套餐用量。无需账号，没有项目后
 
 Surge Quota reads local statistics and group information using the CLI provided by Surge Mac. It has no project backend, telemetry, ads or analytics. Local scanning and metering do not contact subscription providers or modify Surge.
 
-Only **Fetch Allowance & Usage** and **Read Subscription** request selected HTTPS URLs. The provider can see the outgoing IP address, path and query parameters, including any token. The app sends a fixed `User-Agent: Surge Mac/6.13.1`, uses an ephemeral session without cookies or stored credentials, and rejects redirects. It reads up to 4 MiB of UTF-8 Surge configuration or proxy entries and optional usage and title headers. There is no background polling.
+Only **Fetch Allowance & Usage**, **Read Subscription** and **Fetch usage** request selected HTTPS URLs. For existing plans, check the current host first. A group name can outlive its subscription URL. Discarding a reading cannot undo a request. The provider can see the outgoing IP address, path and query parameters, including any token. The app sends a fixed `User-Agent: Surge Mac/6.13.1`, uses an ephemeral session without cookies or stored credentials, and rejects redirects. It reads up to 4 MiB of UTF-8 Surge configuration or proxy entries and optional usage and title headers. There is no background polling.
+
+Local programs running as your macOS user can query plan IDs, names, quotas, usage, timestamps and reading status. The CLI uses a Unix socket in a private directory with no network port, or a read-only disk snapshot while the app is closed. It omits proxy assignments and subscription URLs. **Allow local CLI writes** is off by default. Enabling it allows any program running as this user to calibrate usage. Short-lived in-memory operation tokens protect against duplicate and stale edits. Turning writes off invalidates them. Keep command output private.
 
 The owner-only `state.json` file above stores **plain-text JSON**. It includes plan names, short labels, prefixes, quotas, reset rules, preferences, current usage, reminder state, hashed identifiers and previous counters. It excludes subscription URLs, raw profiles, responses, proxy lists and browsing history. Enabled notifications show the plan name.
 

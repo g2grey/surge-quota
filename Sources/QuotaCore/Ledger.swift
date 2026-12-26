@@ -1,7 +1,7 @@
 import Foundation
 
 public enum LedgerError: Error, Equatable {
-    case invalidPlan, invalidUsage, sampleRequired, invalidSample, invalidState
+    case invalidPlan, invalidUsage, sampleRequired, invalidSample, invalidState, staleEdit, truncation
 }
 
 /// In-memory only. The same resolution is used for preview, rate filtering and accounting.
@@ -73,6 +73,7 @@ public struct Account: Codable, Sendable {
     public fileprivate(set) var sampledAt: Date?
     public fileprivate(set) var calibrated = false
     public fileprivate(set) var uncertain = false
+    public fileprivate(set) var reason: UncertaintyReason?
     fileprivate var baseline: Readings = [:]
     fileprivate var sent = Set<Notice.Kind>()
 
@@ -81,7 +82,7 @@ public struct Account: Codable, Sendable {
     }
 
     fileprivate mutating func advance(
-        _ readings: Readings, plan: Plan, date: Date, boundary: Bool, conflict: Bool, reminders: Reminders
+        _ readings: Readings, plan: Plan, date: Date, boundary: Date?, conflict: Bool, unknown: Bool, reminders: Reminders
     ) throws -> Notice? {
         guard date >= cycle.start, sampledAt.map({ date > $0 }) ?? true else { return nil }
         let previous = self
@@ -92,25 +93,38 @@ public struct Account: Codable, Sendable {
             // A boundary timer for one plan cannot validate another plan's missed reset.
             // An initial account with no user-supplied reading stays uncalibrated.
             if previous.calibrated || previous.uncertain {
-                calibrated = boundary && date.timeIntervalSince(next.start) < 30
+                calibrated = boundary == next.start && date.timeIntervalSince(next.start) < 30
                 uncertain = !calibrated
+                if uncertain { reason = .missedReset }
             }
         } else if calibrated {
-            if readings.count != baseline.count { uncertain = true }
+            var gap = baseline.keys.contains { readings[$0] == nil }
             for (key, current) in readings {
-                guard let old = baseline[key], old.nodeID == current.nodeID, current.total >= old.total else {
-                    uncertain = true
+                guard let old = baseline[key] else {
+                    // A newly visible direction with no bytes has no history to lose.
+                    if current.total != 0 || unknown { gap = true }
+                    continue
+                }
+                guard old.nodeID == current.nodeID, current.total >= old.total else {
+                    gap = true
                     continue
                 }
                 // Clamp before addition to avoid overflow even with very large totals.
                 used += min(plan.quota - used, current.total - old.total)
+            }
+            if gap {
+                uncertain = true
+                reason = .counterGap
             }
         }
         // Advancing every baseline, including at the cap, prevents a later quota
         // increase from restoring excess bytes or charging a missing key twice.
         sampledAt = date
         baseline = readings
-        if conflict && calibrated { uncertain = true }
+        if conflict && calibrated {
+            uncertain = true
+            reason = .counterGap
+        }
         guard reminders.enabled, calibrated, !uncertain, previous.cycle == cycle,
               used > previous.used, let previousDate = previous.sampledAt else { return nil }
         let entered = triggers(plan.quota, date, reminders)
@@ -149,13 +163,13 @@ public struct Ledger: Codable, Sendable {
 
     @discardableResult
     public mutating func ingest(
-        _ sample: Sample, boundary: Bool = false, reminders: Reminders = Reminders()
+        _ sample: Sample, boundary: Date? = nil, reminders: Reminders = Reminders()
     ) throws -> [Notice] {
         try settle(sample, boundary: boundary, reminders: reminders, muting: nil)
     }
 
     private mutating func settle(
-        _ sample: Sample, boundary: Bool, reminders: Reminders, muting editedID: UUID?
+        _ sample: Sample, boundary: Date?, reminders: Reminders, muting editedID: UUID?
     ) throws -> [Notice] {
         let grouped = try sample.readings(for: plans)
         var updated = accounts
@@ -165,6 +179,7 @@ public struct Ledger: Codable, Sendable {
                   (0...plan.quota).contains(account.used) else { throw LedgerError.invalidState }
             if let notice = try account.advance(grouped.byPlan[plan.id] ?? [:], plan: plan, date: sample.date,
                                                 boundary: boundary, conflict: grouped.conflicts.contains(plan.id),
+                                                unknown: sample.unknown > 0,
                                                 reminders: plan.id == editedID ? Reminders() : reminders) {
                 notices.append(notice)
             }
@@ -178,7 +193,8 @@ public struct Ledger: Codable, Sendable {
     /// Metadata edits without a sample leave existing counters untouched.
     @discardableResult
     public mutating func save(
-        _ plan: Plan, used: Int64?, sample: Sample?, now: Date, reminders: Reminders = Reminders()
+        _ plan: Plan, used: Int64?, sample: Sample?, now: Date, reminders: Reminders = Reminders(),
+        boundary: Date? = nil, allowTruncation: Bool = false
     ) throws -> [Notice] {
         let reference = sample?.date ?? now
         let cycle = Cycle(plan: plan, at: reference)
@@ -199,7 +215,7 @@ public struct Ledger: Codable, Sendable {
                   used == nil || Cycle(plan: plan, at: now) == cycle else { throw LedgerError.invalidSample }
             // Apply the old cap and ownership first. Mute the edited plan before
             // evaluating its thresholds so it doesn't consume its reminder budget.
-            notices = try draft.settle(sample, boundary: false, reminders: reminders, muting: plan.id)
+            notices = try draft.settle(sample, boundary: boundary, reminders: reminders, muting: plan.id)
         }
         if let index = draft.plans.firstIndex(where: { $0.id == plan.id }) {
             draft.plans[index] = plan
@@ -210,10 +226,12 @@ public struct Ledger: Codable, Sendable {
         if Cycle(plan: plan, at: account.cycle.start) != account.cycle {
             account = Account(cycle: cycle)
         }
+        guard account.used <= plan.quota || allowTruncation else { throw LedgerError.truncation }
         if let used {
             account.used = used
             account.calibrated = true
             account.uncertain = false
+            account.reason = nil
         } else {
             account.used = min(plan.quota, account.used)
         }
@@ -245,6 +263,7 @@ public struct Ledger: Codable, Sendable {
             guard plan.quota > 0, !plan.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   let account = accounts[plan.id], (0...plan.quota).contains(account.used),
                   account.calibrated ? account.sampledAt != nil : account.used == 0,
+                  (account.uncertain || account.reason == nil), account.reason != .conflict,
                   account.cycle.start < account.cycle.end,
                   Cycle(plan: plan, at: account.cycle.start) == account.cycle else {
                 throw LedgerError.invalidState
