@@ -19,6 +19,12 @@ public struct SurgeClient: Sendable {
         self.reader = SnapshotReader(process: cli)
     }
 
+    @MainActor public func checkInstallation(requireRunning: Bool = true) throws {
+        if process.executable == nil {
+            _ = try CLIProcess.installedCLI(importing: true, requireRunning: requireRunning)
+        }
+    }
+
     public func sample(forceMapping: Bool = false) async throws -> Sample {
         try await reader.read(forceMapping: forceMapping)
     }
@@ -66,10 +72,28 @@ public struct SurgeClient: Sendable {
         try await providerSnapshot(for: id, plans: plans).source
     }
 
-    public func readProvider(_ source: ProviderSource, plans: [Plan]) async throws -> ProviderReading {
+    public func resourceEvents() async throws -> [String:Date] {
+        let data = try await process.dump(["--raw", "external-resource", "list"])
+        return try ResourceEvents.parse(data, now: Date())
+    }
+
+    private func verify(_ current: ProviderSource, against source: ProviderSource) throws {
+        guard current.resource == source.resource, current.binding == source.binding else { throw ImportError.changedSource }
+        guard current == source else { throw ImportError.mismatch }
+    }
+
+    public func readProvider(_ source: ProviderSource, plans: [Plan],
+                             beforeFetch: @Sendable (Sample) async throws -> Void = { _ in }) async throws -> ProviderReading {
         let current = try await providerSnapshot(for: source.planID, plans: plans)
-        guard current.source == source else { throw ImportError.changedSource }
-        let usage = try await current.scan.providerUsage(source, fetch: fetchSubscription)
+        try verify(current.source, against: source)
+        try await beforeFetch(current.sample)
+        try Task.checkCancellation()
+        let usage: (used: Int64, overLimit: Bool, expiresAt: Date?)
+        do { usage = try await current.scan.providerUsage(source, fetch: fetchSubscription) }
+        catch let suggestion as TextUsage {
+            _ = try await prepareCalibration(source, plans: plans)
+            throw suggestion
+        }
         // Don't bill local traffic from before the reply a second time.
         let anchor = try await prepareCalibration(source, plans: plans)
         guard usage.expiresAt.map({ $0 > Date() }) ?? true else { throw ImportError.unavailable }
@@ -78,7 +102,7 @@ public struct SurgeClient: Sendable {
 
     public func prepareCalibration(_ source: ProviderSource, plans: [Plan]) async throws -> Sample {
         let current = try await providerSnapshot(for: source.planID, plans: plans)
-        guard current.source == source else { throw ImportError.changedSource }
+        try verify(current.source, against: source)
         return current.sample
     }
 

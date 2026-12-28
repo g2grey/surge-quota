@@ -17,6 +17,13 @@ public final class PreferencesBridge: ObservableObject {
     @Published public var updateMessage: String?
     @Published public var manualVersion: String?
 
+    @Published public var automatic = Set<UUID>()
+    @Published public var paused = Set<UUID>()
+    @Published public var autoMessage: [UUID:String] = [:]
+    @Published public var checkedAt: [UUID:Date] = [:]
+    @Published public var adjustedAt: [UUID:Date] = [:]
+    @Published public var adjustment: [UUID:Int64] = [:]
+    public var onAutomatic: (UUID, EditStamp, Bool) async throws -> Void = { _, _, _ in throw CancellationError() }
     public var onPin: (UUID, Bool) async throws -> Void = { _, _ in throw CancellationError() }
     public var onCheck: () -> Void = {}
     public var onViewUpdate: (String) -> Void = { _ in }

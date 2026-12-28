@@ -137,12 +137,16 @@ struct Panel: View {
                          expanded: expanded == plan.id && model.quick == nil,
                          feedback: model.quick == nil && model.quickError == nil && controller.panelFeedback?.planID == plan.id
                             ? controller.panelFeedback?.message : nil,
+                         review: controller.automatic?.reviews[plan.id],
+                         submitting: controller.automatic?.submitting == plan.id,
+                         dismissReview: { controller.automatic.dismiss(plan.id) },
+                         applyReview: { Task { await controller.automatic.confirm(plan.id) } },
                          toggle: { expanded = expanded == plan.id ? nil : plan.id },
                          open: { controller.showSettings(editID: plan.id, matching: $0) }) {
                     expanded = nil
                     if controller.access.keepEditor { controller.showSettings(editID: plan.id) }
                     else { controller.beginQuick(plan) }
-                }.disabled(model.quick != nil || !controller.access.canNavigate)
+                }.disabled(model.quick != nil || !controller.access.canNavigate || controller.automatic?.submitting != nil)
                 if model.quick == plan.id {
                     QuickCalibration(model: model) { controller.showSettings(editID: plan.id) }
                         .id("quick")
@@ -159,6 +163,10 @@ struct MeterRow: View {
     var options = Options()
     var expanded = false
     var feedback: String?
+    var review: AutomaticReview?
+    var submitting = false
+    var dismissReview: () -> Void = {}
+    var applyReview: () -> Void = {}
     var toggle: () -> Void = {}
     var open: (Bool) -> Void = { _ in }
     let calibrate: () -> Void
@@ -182,6 +190,13 @@ struct MeterRow: View {
                             Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption2)
                         }
                     }.buttonStyle(.plain).foregroundStyle(.orange).fixedSize()
+                } else if reliable, let review {
+                    Button(action: toggle) {
+                        Text(tr("服务商 ", "Provider ") + Amount.difference(review.provider - review.local, in: meter.plan.unit))
+                    }
+                    .buttonStyle(.link)
+                    .help(tr("核对用量", "Review usage"))
+                    .accessibilityHint(tr("核对用量", "Review usage"))
                 } else if reliable, meter.ratio == 0 {
                     Text(tr("已耗尽", "Depleted")).foregroundStyle(.red)
                 } else if reliable, meter.pace == .fast {
@@ -218,6 +233,9 @@ struct MeterRow: View {
                 Text(feedback).font(.callout).foregroundStyle(.secondary)
             }
             if expanded, let issue { explanation(issue) }
+            else if expanded, let review, reliable {
+                ReviewDetails(review: review, unit: meter.plan.unit, submitting: submitting, dismiss: dismissReview, apply: applyReview) { open(false) }
+            }
         }
         .font(.system(size: 12)).monospacedDigit()
         .padding(.horizontal, 18).padding(.vertical, 14)
@@ -266,5 +284,55 @@ struct MeterRow: View {
 
     private var reset: some View {
         Text(meter.relativeReset).help(MeterPresentation.resetDate(meter))
+    }
+}
+
+private struct ReviewDetails: View {
+    let review: AutomaticReview
+    let unit: VolumeUnit
+    let submitting: Bool
+    let dismiss, apply, reopen: () -> Void
+    @State private var confirmZero = false
+
+    var body: some View {
+        let delta = review.provider - review.local
+        let amount = String(Amount.difference(delta, in: unit).dropFirst())
+        VStack(alignment: .leading, spacing: 6) {
+            if review.overLimit {
+                Text(tr("服务商用量已超额，以下读数和差额按总额度封顶。",
+                        "Provider usage exceeded the allowance. Usage and the difference are capped."))
+            }
+            Text(delta > 0 ? tr("服务商用量比本机估算多 \(amount)，暂未调整。",
+                                "Provider usage is \(amount) higher. No adjustment was made.")
+                          : tr("服务商用量比本机估算少 \(amount)，暂未调整。",
+                               "Provider usage is \(amount) lower. No adjustment was made."))
+            LabeledContent(review.overLimit ? tr("服务商已用（封顶）", "Provider usage (capped)") : tr("服务商已用", "Provider usage"),
+                           value: Amount.display(review.provider, in: unit))
+            LabeledContent(tr("本机估算", "Local estimate"), value: Amount.display(review.local, in: unit))
+            LabeledContent(tr("订阅更新", "Subscription updated"), value: review.update.formatted())
+            LabeledContent(tr("实际核对", "Checked"), value: review.checked.formatted())
+            Text(tr("服务商可能延迟计费或计入其他设备。应用读数时会补入核对后可确认的本机增量。",
+                    "Billing may lag or include other devices. Applying adds verified local usage since this check."))
+                .foregroundStyle(.secondary)
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                HStack {
+                    if submitting {
+                        ProgressView().controlSize(.small)
+                        Text(tr("正在应用读数…", "Applying reading…"))
+                    } else if review.valid(at: context.date) {
+                        Button(tr("应用读数", "Apply reading")) {
+                            if review.provider == 0 { confirmZero = true } else { apply() }
+                        }
+                        .confirmationDialog(tr("确认采用零用量？", "Apply zero usage?"), isPresented: $confirmZero) {
+                            Button(tr("确认校准", "Apply"), role: .destructive, action: apply)
+                        }
+                    } else {
+                        Button(tr("读数已失效，重新核对", "Expired. Check again"), action: reopen)
+                    }
+                    Spacer()
+                    Button(tr("忽略本次", "Dismiss this reading"), action: dismiss)
+                }.buttonStyle(.link).disabled(submitting)
+            }
+        }.fixedSize(horizontal: false, vertical: true)
     }
 }

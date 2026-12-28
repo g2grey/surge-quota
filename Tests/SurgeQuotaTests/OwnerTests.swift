@@ -19,6 +19,7 @@ final class OwnerTests: XCTestCase {
         case "$*" in
         '--raw dump traffic-stat POLICY-NAME::') echo '{"result":{}}' ;;
         'dump traffic-stat POLICY-NAME::') echo 'No records' ;;
+        'profile section get Proxy Group') cat "$0.profile" ;;
         '--raw dump policy-group-sub-policies') echo '{"map":{"Mix":[{"name":"North","isGroup":false}]}}' ;;
         *) exit 1 ;;
         esac
@@ -31,6 +32,28 @@ final class OwnerTests: XCTestCase {
         XCTAssertFalse(controller.refreshing)
         XCTAssertFalse(FileManager.default.fileExists(atPath: cli.path + ".calls"))
         let model = controller.preferences
+        model.onCheckInstallation()
+        let found = model.connection
+        try await model.onOptions(model.options)
+        XCTAssertEqual(model.connection, found)
+        do { _ = try await model.onDiscover(); XCTFail("Unsupported command should fail") }
+        catch {
+            XCTAssertEqual(model.connection, model.diagnostic(error))
+            let failure = model.connection
+            try await model.onOptions(model.options)
+            XCTAssertEqual(model.connection, failure)
+        }
+        let profile = cli.appendingPathExtension("profile")
+        try "Mix = select, North".write(to: profile, atomically: true, encoding: .utf8)
+        let none = try await model.onDiscover()
+        XCTAssertTrue(none.isEmpty)
+        let empty = model.connection
+        XCTAssertNotEqual(found, empty)
+        try "Mix = select, policy-path=https://example.invalid/synthetic".write(to: profile, atomically: true, encoding: .utf8)
+        let rows = try await model.onDiscover()
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertNotEqual(model.connection, empty)
+        XCTAssertEqual(model.connection, tr("已连接本机 Surge", "Connected to Surge"))
         let hidden = dir.appendingPathComponent("unavailable")
         try FileManager.default.moveItem(at: cli, to: hidden)
         model.onRetry()

@@ -6,6 +6,7 @@ public struct Snapshot: Sendable {
     public let editVersions: [UUID: Int]
     public let notices: [Notice]
     public var calibration: CalibrationFeedback?
+    public var action: AdjustmentRules.Action?
 }
 
 public enum Edit: Sendable {
@@ -16,13 +17,15 @@ public enum Edit: Sendable {
     case setPinned(UUID, Bool)
     case options(Options)
     case clearAppearances
+    case automatic(AutomaticReading)
+    case authorize(UUID, AutoGrant?, Date?)
 }
 
 /// All disk IO and read-modify-write operations are run serially off the UI actor.
 /// Callers obtain a revision before starting an async query; a committed edit
 /// invalidates every earlier query, even if that process exits successfully.
 public actor Journal {
-    private let file: StateFile
+    let file: StateFile
     private var state: AppState
     private var revision = 0
     private var editVersions: [UUID: Int] = [:]
@@ -46,6 +49,7 @@ public actor Journal {
         var next = state
         var notices: [Notice] = []
         var calibration: CalibrationFeedback?
+        var action: AdjustmentRules.Action?
         switch change {
         case let .save(plan, used, sample):
             if let stamp {
@@ -63,6 +67,22 @@ public actor Journal {
         case let .addPlans(items, sample):
             notices = try next.ledger.addPlans(items, sample: sample, now: now,
                                               reminders: state.options.reminders, boundary: boundary)
+        case let .automatic(reading):
+            guard let plan = state.ledger.plans.first(where: { $0.id == reading.id }),
+                  stamp?.matches(plan, version: editVersions[reading.id, default: 0], now: now) == true,
+                  try reserved(reading.grant, update: reading.update) else { throw LedgerError.staleEdit }
+            action = try next.ledger.finishAutomatic(reading, now: now)
+        case let .authorize(id, grant, baseline):
+            if let grant {
+                guard let plan = state.ledger.plans.first(where: { $0.id == id }),
+                      let account = state.ledger.accounts[id], account.grant == nil,
+                      stamp?.matches(plan, version: editVersions[id, default: 0], now: now) == true,
+                      account.calibrated, !account.uncertain, account.cycle == Cycle(plan: plan, at: now),
+                      grant.matches(plan), let baseline, baseline.timeIntervalSince1970 > 0, baseline <= now
+                else { throw LedgerError.staleEdit }
+                try establish(grant, baseline: baseline, now: now)
+            }
+            try next.ledger.authorize(id, grant: grant)
         case let .delete(id):
             next.ledger.remove(id)
         case let .order(order):
@@ -84,8 +104,13 @@ public actor Journal {
             next.options = options
         }
         next.options.syncThemeSlots(next.ledger.plans)
+        try Task.checkCancellation()
         try persist(next)
+        let revoked = state.ledger.accounts.contains { id, account in
+            account.grant != nil && account.grant != next.ledger.accounts[id]?.grant
+        }
         state = next
+        if revoked { try? prune(now: now) }
         revision += 1
         switch change {
         case let .save(plan, _, _): editVersions[plan.id] = revision
@@ -94,10 +119,12 @@ public actor Journal {
         case let .delete(id): editVersions[id] = nil
         case .clearAppearances:
             for plan in next.ledger.plans { editVersions[plan.id] = revision }
-        case .order, .setPinned, .options: break
+        case let .automatic(reading):
+            if case .increase = action { editVersions[reading.id] = revision }
+        case .order, .setPinned, .options, .authorize: break
         }
         return Snapshot(state: state, revision: revision, editVersions: editVersions, notices: notices,
-                        calibration: calibration)
+                        calibration: calibration, action: action)
     }
 
     public func record(_ sample: Sample, revision expected: Int, boundary: Date?) throws -> Snapshot? {

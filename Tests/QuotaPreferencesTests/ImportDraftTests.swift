@@ -149,3 +149,81 @@ final class ImportDraftTests: XCTestCase {
         XCTAssertFalse(ImportDraft.message(for: failure).contains("private"))
     }
 }
+
+extension ImportDraftTests {
+    func testUsageSuggestionIsVisibleBeforeAllowanceIsKnownOrCorrected() {
+        let remaining = TextUsage(remaining: TextAmount(number: "80", unit: "GiB"))
+        var used = TextUsage()
+        used.used = TextAmount(number: "20", unit: "GiB")
+        var directions = TextUsage()
+        directions.upload = TextAmount(number: "5", unit: "GiB")
+        directions.download = TextAmount(number: "15", unit: "GiB")
+        for suggestion in [remaining, used, directions] {
+            var item = source()
+            item.suggestion = suggestion
+            var row = ImportDraft(item)
+            XCTAssertTrue(row.showsTextSuggestion)
+            row.fillText()
+            XCTAssertTrue(row.draft.reading.isEmpty)
+            row.draft.limit = "10"
+            XCTAssertTrue(row.showsTextSuggestion)
+            row.fillText()
+            XCTAssertTrue(row.draft.reading.isEmpty)
+            row.draft.limit = "100"
+            XCTAssertNil(row.draft.used)
+            row.fillText()
+            XCTAssertEqual(row.draft.used, 20 << 30)
+            XCTAssertFalse(row.showsTextSuggestion)
+            row.draft.reading = "0"
+            row.draft.limit = ""
+            XCTAssertFalse(row.showsTextSuggestion)
+        }
+    }
+
+    func testAllowanceOnlySuggestionDisappearsOnceFilled() {
+        var item = source()
+        var suggestion = TextUsage()
+        suggestion.total = TextAmount(number: "100", unit: "GiB")
+        item.suggestion = suggestion
+        var row = ImportDraft(item)
+        XCTAssertTrue(row.showsTextSuggestion)
+        row.fillText()
+        XCTAssertFalse(row.showsTextSuggestion)
+        XCTAssertEqual(row.draft.value.quota, 100 << 30)
+        XCTAssertNil(row.draft.used)
+    }
+
+    func testTextNeedsExplicitFillAndPreservesZero() {
+        var item = source(quota: 100 << 30)
+        item.suggestion = TextUsage(remaining: TextAmount(number: "80", unit: "GiB"))
+        var row = ImportDraft(item)
+        XCTAssertNil(row.draft.used)
+        XCTAssertTrue(row.showsTextSuggestion)
+        row.fillText()
+        XCTAssertEqual(row.draft.used, 20 << 30)
+        row.draft.reading = "0"
+        XCTAssertFalse(row.showsTextSuggestion)
+        row.fillText()
+        XCTAssertEqual(row.draft.used, 0)
+    }
+}
+
+extension ImportDraftTests {
+    func testFillAllowanceThenRemainingRequiresTwoActions() {
+        var item = source()
+        var suggestion = TextUsage(remaining: TextAmount(number: "80", unit: "GiB"))
+        suggestion.total = TextAmount(number: "100", unit: "GiB")
+        item.suggestion = suggestion
+        var row = ImportDraft(item)
+        XCTAssertTrue(row.draft.limit.isEmpty)
+        XCTAssertTrue(row.showsTextSuggestion)
+        row.fillText()
+        XCTAssertEqual(row.draft.value.quota, 100 << 30)
+        XCTAssertNil(row.draft.used)
+        row.fillText()
+        XCTAssertEqual(row.draft.used, 20 << 30)
+        row.draft.reading = "0"
+        row.fillText()
+        XCTAssertEqual(row.draft.used, 0)
+    }
+}

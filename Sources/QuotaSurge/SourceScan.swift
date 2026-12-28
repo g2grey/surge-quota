@@ -1,9 +1,11 @@
 import Foundation
 import QuotaCore
 
-/// Local review only. Never expose the URL to the UI or persist a source fingerprint.
+/// Only the host and opaque consent identifiers can leave this module.
 public struct ProviderSource: Sendable, Equatable {
     public let host: String
+    public let resource: String
+    public let binding: String
     let planID: UUID
     fileprivate let quota: Int64
     fileprivate let sourceID: String
@@ -206,7 +208,8 @@ struct SourceScan: Sendable {
               !plan.groupIDs.isEmpty, plan.groupIDs.isDisjoint(with: duplicateGroups),
               let source = sources.first(where: { $0.preview.plan.groupIDs == plan.groupIDs }),
               !source.members.isEmpty, let url = source.url, let host = url.host(percentEncoded: true),
-              !host.contains("%") else { throw ImportError.mismatch }
+              !host.contains("%"), let resource = SubscriptionLink.resource(url.absoluteString),
+              sources.filter({ $0.url.flatMap { SubscriptionLink.resource($0.absoluteString) } == resource }).count == 1 else { throw ImportError.mismatch }
 
         let selected = nodes.filter { !plan.groupIDs.isDisjoint(with: $0.groups.keys) }
         let actual = Ownership(plans: plans, nodes: nodes).owners
@@ -222,7 +225,8 @@ struct SourceScan: Sendable {
             return ([node.id, hashes[node.name] ?? ""] + groups).joined(separator: ":")
         }
         let membership = opaqueID(identities.sorted().joined(separator: "\u{0}"))
-        return ProviderSource(host: host, planID: id, quota: plan.quota,
+        return ProviderSource(host: host, resource: resource, binding: AutoGrant.binding(resource, plan.groupIDs),
+                              planID: id, quota: plan.quota,
                               sourceID: source.preview.id, membership: membership)
     }
 
@@ -233,9 +237,14 @@ struct SourceScan: Sendable {
         try Task.checkCancellation()
         let payload = try await Self.payload(url, fetch: fetch)
         try Task.checkCancellation()
-        guard current.members.isSubset(of: payload.names), payload.quota == source.quota,
-              let used = payload.used else { throw ImportError.mismatch }
-        return (used, payload.overLimit, try payload.activeExpiry(at: Date()))
+        guard current.members.isSubset(of: payload.names) else { throw ImportError.mismatch }
+        let expiry = try payload.activeExpiry(at: Date())
+        guard payload.quota == nil || payload.quota == source.quota else { throw ImportError.allowance }
+        if let suggestion = payload.suggestion, suggestion.usage(quota: source.quota) != nil {
+            throw suggestion
+        }
+        guard payload.quota == source.quota, let used = payload.used else { throw ImportError.incomplete }
+        return (used, payload.overLimit, expiry)
     }
 
     func readUsage(_ ids: Set<String>, fetch: Fetch) async throws -> [ImportCandidate] {
@@ -273,6 +282,7 @@ struct SourceScan: Sendable {
         var row = source
         row.plan.quota = payload.quota ?? 0
         row.used = payload.used
+        row.suggestion = payload.suggestion
         row.overLimit = payload.overLimit
         return row
     }

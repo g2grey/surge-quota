@@ -12,6 +12,12 @@ public enum SubscriptionLink {
         return url
     }
 
+    public static func resource(_ text: String) -> String? {
+        guard let url = parse(text) else { return nil }
+        // Fragments never reach the server. Preserve query order and percent escapes.
+        return opaqueID(String(url.absoluteString.prefix { $0 != "#" }))
+    }
+
     public static func host(_ text: String) -> String? {
         parse(text)?.host(percentEncoded: true)
     }
@@ -26,6 +32,7 @@ public struct ImportCandidate: Identifiable, Equatable, Sendable {
     public var used: Int64?
     public var overLimit: Bool
     public var failed: Bool
+    public var suggestion: TextUsage?
 
     public init(id: String, plan: Plan, matched: Int, canFetch: Bool = false,
                 used: Int64? = nil, overLimit: Bool = false, failed: Bool = false) {
@@ -53,7 +60,7 @@ public struct ImportSelection: Sendable {
 }
 
 public enum ImportError: Error, Equatable, Sendable {
-    case invalidLink, unavailable, mismatch, conflict, changedSource
+    case invalidLink, unavailable, mismatch, conflict, changedSource, allowance, incomplete
 }
 
 extension Ledger {

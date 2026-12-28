@@ -12,13 +12,24 @@ Surge Quota 在你的 Mac 上估算套餐用量。无需账号，没有项目后
 
 优先使用「从 Surge 导入」或「手动添加」。如果需要「其他方式 → 粘贴订阅链接」，请将链接粘贴到应用的遮蔽输入框，不要发给助手。粘贴本身不会发起请求。读取前仅显示目标主机名供你核对，路径和查询参数保持隐藏。请留意剪贴板历史或同步服务可能保留原链接。
 
-只有点击「读取所选额度和用量」、粘贴链接后点击「读取订阅」，或核对单个套餐时点击「读取用量」，应用才会向相应地址发送 HTTPS GET 请求。每次读取只访问所选来源，不在后台轮询。你也可以跳过读取，手动填写额度和用量。
+手动读取时，点击「读取所选额度和用量」、粘贴链接后点击「读取订阅」，或核对单个套餐时点击「读取用量」，应用才会向相应地址发送 HTTPS GET 请求。每次读取只访问所选来源，不在后台轮询。你也可以跳过读取，手动填写额度和用量。
 
 - 订阅服务器能看到请求的出口 IP、请求路径及查询参数，其中可能包含访问令牌。请只读取可信来源。当前版本固定发送 `User-Agent: Surge Mac/6.13.1`，该值不反映本机实际安装的 Surge 版本。
 - 应用使用临时会话，禁用 URL 缓存、Cookie 和凭据存储，拒绝重定向，不访问响应中列出的其他链接。
 - 应用最多读取 4 MiB 的 UTF-8 Surge 配置或节点列表，用节点名匹配本机代理。若响应提供 `Subscription-Userinfo` 或 `Profile-Title`，应用会尝试提取额度、已用量或建议名称。保存前可以修改。
 
 核对已有套餐时，应用先在本机查找当前订阅来源，仅显示主机名。组名相同不代表订阅地址一直没变。请先核对来源。读取后可放弃应用读数，已经发出的请求无法撤回。
+
+仅在没有完整字节读数时，应用可能在内存中从同一响应的代理名称或说明行提取简体中文、繁体中文或英文数值。核对单位和含义后，点「填入」才会填入空白字段。不会把文字送给外部服务，文字不能用于自动校准。
+
+## 可选的自动校准
+
+新装、从旧版升级和新增套餐时均默认关闭。每个已保存套餐单独确认当前主机和额外请求。开启只在本机建立基准。有授权时，应用随成功采样检查本机资源更新时间。只有新的手动或定时更新在本期开始超过一小时后成功，且晚于最近校准，才可能重新检查策略组并向获准的完整地址额外发送一次上述 HTTPS GET。链接变化（即使主机相同）、归属不明或无法验证更新时间时不访问新来源。应用不触发 Surge 更新，不轮询服务商。
+
+每个来源任意 24 小时最多一次自动尝试，失败也计入。以最近一次尝试为起点，期间发生的更新即使稍后才发现也不会补发。手动读取不受此限制。关闭立即阻止新请求和写入并取消在途任务，已发送的请求无法收回。若保存关闭失败，本次运行仍暂停，重启前请重试。此授权独立于版本检查和命令行写入。
+
+- 账本保存不透明的资源及绑定标识、随机授权标记、本期最近核对和自动调整时间、调整量，以及用于识别上期重复读数的不透明摘要。摘要随下次重置替换，撤销授权后清除。待核对读数只在内存中保留。
+- 同目录的 `auto-calibration.json` 仅当前用户可读写（0600），保存不透明标识、已见成功时间和最近尝试时间。它不能单独恢复授权。来源仍有授权时保留最近一次尝试时间，用于判断迟发现的更新。关闭、删除或改绑后移除对应基准。来源不再使用时，已满 24 小时的尝试记录在本次或后续授权变更时清理。缺失或损坏时暂停自动请求。若需清除记录，请先关闭所有套餐的自动校准，退出后删除此文件。删除整个数据目录也会删除账本。
 
 ## 可选的更新检查
 
@@ -34,7 +45,7 @@ Surge Quota 在你的 Mac 上估算套餐用量。无需账号，没有项目后
 
 应用安装在默认位置时，提示词还会列出一条可选的本机只读命令。提示词要求助手先说明数据范围和云端处理风险，单独询问并等你明确回复「查一次本机摘要」后才执行一次。拒绝或查询失败时应继续提供界面指导。
 
-- **添加套餐**时，`discover --json` 返回所有候选来源的序号、匹配节点数和是否支持在线读取。它只扫描本机，不访问订阅。
+- **添加套餐**时，`discover --json` 返回所有候选来源的序号、匹配节点数和是否支持在线读取。它只扫描本机，不访问订阅。失败时可能附带固定原因码和最低版本要求，不返回本机版本。
 - **核对用量**时，`status --redacted --json` 返回**全部已保存套餐**的序号、单位、额度、已知的用量和余量，以及读数状态。
 
 两种摘要均不含名称、ID、链接、令牌或具体时间。**节点数和用量数字仍可能被助手上传或保存。** 提示词无法约束第三方程序的权限和行为。请只使用你信任的助手，不要分享订阅链接、凭据、原始配置或完整命令输出。
@@ -67,7 +78,15 @@ Surge Quota reads local statistics and group information using the CLI provided 
 
 Prefer **Import from Surge** or **Add Manually**. If you need **More → Paste Subscription Link**, paste into the app’s masked field. Pasting does not send a request. Check the preview, which shows only the destination host and hides the path and query. Clipboard history or sync services may retain the original link.
 
-Only **Fetch Allowance & Usage**, **Read Subscription** and **Fetch usage** request selected subscription URLs. For existing plans, check the current host first. A group name can outlive its subscription URL. Discarding a reading cannot undo a request. The provider can see the outgoing IP address, path and query parameters, including any token. The app sends a fixed `User-Agent: Surge Mac/6.13.1`, uses an ephemeral session without cookies or stored credentials, and rejects redirects. It reads up to 4 MiB of UTF-8 Surge configuration or proxy entries and optional usage and title headers. Subscriptions are never polled in the background.
+For manual reads, **Fetch Allowance & Usage**, **Read Subscription** and **Fetch usage** request selected subscription URLs. For existing plans, check the current host first. A group name can outlive its subscription URL. Discarding a reading cannot undo a request. The provider can see the outgoing IP address, path and query parameters, including any token. The app sends a fixed `User-Agent: Surge Mac/6.13.1`, uses an ephemeral session without cookies or stored credentials, and rejects redirects. It reads up to 4 MiB of UTF-8 Surge configuration or proxy entries and optional usage and title headers. Subscriptions are never polled in the background.
+
+If byte fields are incomplete, the app may extract Simplified Chinese, Traditional Chinese or English amounts from proxy names or comments in that same response. This happens locally in memory. Verify units and meaning before choosing **Fill in**. Text never authorizes an automatic adjustment.
+
+**Automatically adjust usage** is off by default for new installs, upgrades from older versions and new plans. Confirm the host and extra request separately for each saved plan. Enabling only establishes a local baseline. For enabled plans, successful samples can check local resource times. A new scheduled or manual Surge update must succeed more than one hour after reset and after the last calibration. Once reverified against local groups, the exact authorized URL may receive one additional HTTPS GET as described above. A changed URL, even on the same host, requires fresh consent. Unverified ownership or update times block requests. The app never refreshes Surge subscriptions.
+
+Each source allows one automatic attempt per rolling 24 hours, failures included. Updates during that interval are skipped even if discovered later. Manual reads are independent. Turning off blocks further automatic requests and writes and cancels outstanding work. Sent requests cannot be recalled. If saving fails, checks stay paused for this session. Retry before restarting. Update checks and CLI writes have separate switches.
+
+The ledger holds opaque resource and binding identifiers, a random consent identifier, current-cycle check and adjustment times and amount, and an opaque comparison value for detecting repeated prior-cycle usage. The comparison value is replaced at reset and cleared on revocation. Pending readings stay in memory. The owner-only (0600) file `auto-calibration.json` holds opaque identifiers, last seen update times and recent attempts. It cannot grant consent. The last attempt time is retained for each authorized source to evaluate late observations. Disabling, deleting or rebinding removes the corresponding baseline. Once a source is unused, its attempt record is removed on a consent change at least 24 hours after the attempt. Missing or damaged records block automatic requests. Disable all automatic adjustments and quit before removing this file to erase these records.
 
 **Allow update checks** is off for new installs and upgrades from 1.1.0. When off, the app opens no session and makes no network probes for updates. When on, manual checks and automatic checks use the same endpoint. Enabling, launching, waking, opening the panel or reaching the next deadline can trigger an automatic check if at least 24 hours have passed since the last attempt. Disabling cancels scheduling and pending checks immediately. Sent requests cannot be recalled. If saving fails, checks stay paused for this run. Retry before restarting.
 
@@ -79,7 +98,7 @@ The ledger stores the opt-in. Alongside it, `update-check.json` holds only the l
 
 At the default installation path, each prompt includes one optional read-only command. It instructs the assistant to explain the scope and cloud processing risk, ask separately and wait for your exact reply “Check once” before running it once. If you decline or the query fails, the assistant should continue with interface guidance.
 
-- `discover --json` scans the active local Surge profile without contacting providers. It returns each candidate’s list number, matched proxy count and whether online fetching is supported.
+- `discover --json` scans the active local Surge profile without contacting providers. It returns each candidate’s list number, matched proxy count and whether online fetching is supported. Failures can include a fixed reason code and minimum version, never the installed version.
 - `status --redacted --json` returns list numbers, units, allowances, available usage and remaining amounts, and reading status for **all saved plans**.
 
 Both summaries omit names, IDs, URLs, tokens and timestamps. **An assistant may still upload or retain counts and usage figures.** A prompt cannot enforce permissions or control third-party tools. Use only trusted assistants. Never share subscription links, credentials, raw profiles or full command output.

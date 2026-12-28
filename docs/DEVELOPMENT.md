@@ -8,7 +8,7 @@ Surge Quota 用 Swift 6、SwiftPM、AppKit 和 SwiftUI 构建。应用从本机 
 
 | 模块 | 职责 | 测试入口 |
 | --- | --- | --- |
-| [QuotaSurge](../Sources/QuotaSurge/) | 定位和调用 CLI，将累计计数、节点目录和速率事件转换为内存数据。按用户请求扫描或读取订阅。 | [CLI、来源识别和订阅响应](../Tests/QuotaSurgeTests/) |
+| [QuotaSurge](../Sources/QuotaSurge/) | 定位和调用 CLI，将累计计数、节点目录和速率事件转换为内存数据。在用户操作或单独授权的更新事件中核实来源、读取订阅。 | [CLI、来源识别和订阅响应](../Tests/QuotaSurgeTests/) |
 | [QuotaCore](../Sources/QuotaCore/) | 计算归属、周期、用量、日均预算、提醒和刷新间隔。管理账本与状态文件。 | [计量、导入与恢复](../Tests/QuotaCoreTests/) |
 | [QuotaPreferences](../Sources/QuotaPreferences/) | 编辑套餐、换算单位、预览配色和节点匹配、核对导入项。保存前的修改保留在草稿中。 | [输入、换算和草稿校验](../Tests/QuotaPreferencesTests/) |
 | [SurgeQuota](../Sources/SurgeQuota/) | 协调采样、睡眠和唤醒，更新菜单栏、面板和设置，接入通知、登录启动及可选的版本检查。 | [集成、菜单栏和更新检查](../Tests/SurgeQuotaTests/) |
@@ -28,7 +28,9 @@ Surge Quota 用 Swift 6、SwiftPM、AppKit 和 SwiftUI 构建。应用从本机 
 | `--raw dump policy-group-sub-policies` | 展开嵌套策略组，识别末级代理、所属组和同名歧义。 |
 | `--raw watch traffic` | 从 `connector` 读取已归属代理的 `inCurrentSpeed` 和 `outCurrentSpeed`，控制刷新频率。 |
 | `--raw dump traffic` | 监听不可用时，在累计采样成功后尝试获取分策略速率。 |
-| `profile section get "Proxy Group"` | 仅在导入、核对已有套餐或执行 `discover --json` 时检查当前配置的订阅来源。 |
+| `profile section get "Proxy Group"` | 仅在导入、核对已有套餐（包括合格的自动事件）或执行 `discover --json` 时检查当前配置的订阅来源。 |
+
+自动校准另用 `--raw external-resource list`。导入与核对以 6.11.0 为最低接口版本，资源时间单独检查。优先唯一运行中的副本，未运行时再检查安装位置并按真实路径去重。未知版本由实际命令判断。工具不可执行、版本不足、进程未运行、超时和解析失败分开处理。
 
 [SurgeClient](../Sources/QuotaSurge/SurgeClient.swift) 分开验证累计统计和速率事件。有效的空 `result` 允许建立空基线。无输出、结构缺失、超时或命令失败时保留上次成功的账本和采样时间。监听确认只表示已订阅事件，不能替代有效的速率帧。监听累计值、接口汇总、组汇总和速率积分都不用于记账。
 
@@ -55,6 +57,18 @@ Surge Quota 用 Swift 6、SwiftPM、AppKit 和 SwiftUI 构建。应用从本机 
 网络等待不占编辑锁。响应后重新采样，在内存中跟踪确认前的有效增量。预览使用同一份本机样本估算差额，确认前重新检查来源与归属。任一中间样本回退、方向键不连续、切换周期或期间改过该套餐均拒绝旧结果。放弃时丢弃临时状态。
 
 手动或服务商校准都在同一次账本提交内先按旧规则结算。仅当本期已有校准读数时，才用最终提交的已用字节减去结算后的已用字节。已标记漏计时注明与本机估算比较。预览和成功反馈共用 [Amount.difference](../Sources/QuotaCore/Amount.swift)，小于 1 GiB 或 1 GB 的差额分别用 MiB 或 MB，保留方向，只有精确相等才显示无差额。保存成功后才随本次快照返回反馈，不写入账本。
+
+### 受限的文字候选
+
+[TextExtractor](../Sources/QuotaSurge/TextExtractor.swift) 仅检查有效代理列表的节点名和说明行，按整行标签匹配简繁中文或英文。支持 MB、MiB、GB、GiB、TB、TiB。完整字节头优先，关键字段重复或无效时不拼接。候选保留数值、单位与舍入精度，按已知总额检查，要求用户明确填入。只有剩余量时先确认总额。自动路径只接受完整字节头。
+
+### 订阅更新后的自动校准
+
+- [ResourceEvents](../Sources/QuotaSurge/ResourceEvents.swift) 读取 Surge Mac 6.13.1 的顶层 `defines` 数组，按策略组的 `path` 匹配订阅。保留 `resources`、`result`、`list` 的数组和字典兼容路径。列表格式不兼容与订阅缺少有效更新时间分别提示，均不以当前时间替代。已授权套餐在后续本地检查中恢复。
+- [AutomaticCoordinator](../Sources/SurgeQuota/AutomaticCoordinator.swift) 在常规采样成功后共享本机资源列表检查，通常间隔至少 60 秒。仅处理唯一远程策略组、就绪、无错误、未在更新且有非未来 Unix 秒时间的资源。启动、唤醒或失败后先等有效样本，实际编辑、快速校准或正在提交时避让。预检通过才读取组段，提交前重新核实事件与来源。资源时间失败不改变采样连接状态。
+- [AutoGrant](../Sources/QuotaCore/AutoGrant.swift) 用完整 HTTPS 请求地址（去掉片段，保留转义及参数顺序）派生资源标识，再与排序后的组 ID 生成绑定标识。每次授权有独立随机标记。先写基准，后保存账本授权。原子文件 `auto-calibration.json` 由同一 Journal 串行管理，0600，按标记去重、按资源限频。缺失、损坏或标记不一致时不发送。关闭或改绑后残留文件不能授权。1.3.0 写回会移除授权，保留账本格式 1 和 2。
+- [AdjustmentRules](../Sources/QuotaCore/AdjustmentRules.swift) 按套餐时区求周期，要求成功时间严格晚于起点加 3600 秒和最近校准，早于终点。早期事件与 24 小时限频内事件只推进已见时间。请求前持久化尝试时间，失败不重试。沿用单次 GET 的传输限制。限频跨重置、重启和开关往返。以实际尝试为起点，更新时刻与发现时刻都须相隔至少 86400 秒。仍获授权的来源保留最后一次尝试时间，避免其他套餐改变授权时放行迟发现的旧事件。未使用来源的过期记录在变更授权时清理。
+- 在账本副本按样本时间结算到响应后的锚点，用 [UsageProgress](../Sources/SurgeQuota/Calibration.swift) 校验连续增量。串行提交时只更新目标账户，重新检查授权、版本、有效期、周期、计数及差额。双方均耗尽时不动，跨过耗尽状态需确认。忽略区为总额整除 100 与 10 MB 的较小值。仅可信正差在忽略区外、且不超过总额整除 100 时全额调高。滚动周期时用授权标记和上期已用量生成摘要，识别重复读数。自动调整使旧编辑令牌失效。待确认读数只在本次运行中保留。
 
 ## 3. 计量与恢复
 
@@ -102,7 +116,7 @@ Surge Quota 用 Swift 6、SwiftPM、AppKit 和 SwiftUI 构建。应用从本机 
 
 写入前按套餐核对编辑版本与草稿周期。降额按最新样本检查截断确认，其他套餐的有效边界样本在校准或导入时也按原规则结算。`Edit.order` 核对完整 ID 集合，`Edit.setPinned` 只修改最新套餐的置顶位。排序、置顶和普通采样不改变套餐编辑版本，已有 CLI 令牌仍受周期和有效期限制。
 
-每个账户最多保存两个本期时间标记，均取已提交样本的 `date`。
+基础计量保留以下两个本期时间标记。另有自动核对时间、最近自动调整时间和调整量，跨期清除。
 
 - `issueAt` 记录本次计数中断或错过重置的首次检测时间，异常类型变化时更新。持续异常不刷新时间，旧记录缺失时不补造。即时冲突、未匹配和采样失败没有独立时间。
 - `lastCalibratedAt` 记录最近一次明确填写用量的导入或校准，包括零值和 CLI 校准。校准清除计量异常及其时间，仍存在的归属问题继续提示。跨期重建和修改本期范围时不沿用旧时间。
@@ -144,7 +158,7 @@ Use the executable path copied from Settings → General as a single argument. N
 "/Applications/Surge Quota.app/Contents/MacOS/SurgeQuota" status --redacted --json
 ```
 
-- `discover --json` uses the local Surge CLI to scan the active profile, even before the Surge Quota GUI has run. It never reads the ledger. Each entry in `sources` has `index`, `matchedNodes` and `canFetch`. A true flag only indicates a supported HTTPS address. Provider availability and usage remain unknown.
+- `discover --json` uses the local Surge CLI to scan the active profile, even before the Surge Quota GUI has run. It never reads the ledger. Each entry in `sources` has `index`, `matchedNodes` and `canFetch`. A true flag only indicates a supported HTTPS address. Provider availability and usage remain unknown. An empty scan succeeds with an empty array. Failed discovery keeps v1 and `error: unavailable` and may add a fixed `reason` and, for `surgeVersionTooOld`, `requiredVersion: 6.11.0`. The installed version and raw errors are omitted.
 - `status --redacted --json` returns `source`, `stale` and `summaries` for **all** saved plans. Each entry has `index`, `unit`, `quotaBytes`, `uncertain` and optional `usedBytes` and `remainingBytes`. The summary flags missing usage, metering warnings, live conflicts and unmatched live plans with `uncertain: true`.
 - Both indexes start at 1 and apply only to the current import or plan list order. They are independent and cannot identify the same plan across queries.
 
@@ -171,6 +185,8 @@ swift test --sanitize=thread
 ```
 
 离线测试无需运行 Surge 或访问服务商、GitHub。修复缺陷时先用合成数据复现，再验证修复和失败后的恢复路径。可参考[导入用例](../Tests/QuotaSurgeTests/ImportDiscoveryTests.swift)中的替身进程、[更新调度](../Tests/SurgeQuotaTests/UpdateCheckerTests.swift)中的可控时钟和[请求用例](../Tests/SurgeQuotaTests/UpdateTransportTests.swift)中的模拟响应。账本测试使用独立临时目录。
+
+本地已有 `v1.3.0` 标签时，从项目根目录运行 `bash Tests/Rollback/check.sh` 可执行[账本回退验证](../Tests/Rollback/check.sh)。脚本在临时目录分别编译旧版和当前计量核心，用两种重置规则生成合成账本，升级后启用自动校准，再由旧版写回。重新升级时核对授权失效、用量增量、提醒去重和配色。脚本不会获取远端内容或启动应用。
 
 运行应用需要 Surge Mac。按[打包脚本](../scripts/package.sh)的要求传入尚不存在的绝对输出路径。脚本生成临时签名的应用 ZIP 和校验文件，不会安装或启动应用。**更换解压目录无法隔离账本。** 请用独立的 macOS 测试账户和虚构数据试运行。不要为复现问题切换策略、重启 Surge、刷新订阅、清空统计或制造真实下载流量。
 

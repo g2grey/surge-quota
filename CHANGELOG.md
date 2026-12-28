@@ -2,6 +2,19 @@
 
 [English](#english)
 
+## 1.4.1（构建 10） · 2026-12-29
+
+[下载正式版](https://github.com/g2grey/surge-quota/releases/tag/v1.4.1) · [安装与自行构建](README.md#安装)
+
+提供 Apple Silicon 应用包 `SurgeQuota-1.4.1-10-arm64.zip` 和 `SurgeQuota-1.4.1-10-arm64.zip.sha256`。应用采用 ad-hoc 临时签名，未经 Apple 公证。
+
+**从 1.3.0 升级前**，请[备份旧应用和完整数据目录](README.md#升级与卸载)。套餐、设置和用量可沿用。回退到 1.3.0 并保存账本后，再次升级需要重新授权自动校准。
+
+- **连接诊断**　区分 Surge Mac 安装、CLI 可用性、版本和连接问题。助手查询来源失败时可获得原因与最低版本提示。
+- **订阅用量**　导入和手动核对时，可确认订阅中的中英文流量信息。优先使用响应头中的字节数。请留意服务商可能混用 GB 和 GiB，多台设备共用时本机只能统计经过本机 Surge 的流量。
+- **[自动校准](README.md#自动校准用量)**　每个套餐默认关闭。首次开启只记录更新时间。Surge 手动或定时更新成功后，应用可能额外访问订阅地址，每个来源每 24 小时最多尝试一次。本期须有一次成功更新发生在重置超过一小时后。仅在数据完整可信时自动调高小额差异，单次上限为总额度的 1%。调低、较大差异和耗尽状态变化由你确认。
+- **更新时间**　兼容 Surge Mac 6.13.1 的订阅资源列表，修复自动校准无法开启的问题。分别提示资源格式不兼容和单个订阅缺少有效更新时间。
+
 ## 1.3.0（构建 8） · 2026-12-26
 
 [下载正式版](https://github.com/g2grey/surge-quota/releases/tag/v1.3.0) · [安装与自行构建](README.md#安装)
@@ -41,6 +54,19 @@
 提供 Apple Silicon 应用包 `SurgeQuota-1.0.0-3-arm64.zip` 和 `SurgeQuota-1.0.0-3-arm64.zip.sha256`。应用采用 ad-hoc 临时签名，未经 Apple 公证。计量限本机可归属的代理流量，按 1 倍估算，服务商账单可能有差异。
 
 ## English
+
+### 1.4.1 (build 10) · 2026-12-29
+
+[Download release](https://github.com/g2grey/surge-quota/releases/tag/v1.4.1) · [Installation and source builds](README.en.md#install)
+
+The Apple silicon app is available as `SurgeQuota-1.4.1-10-arm64.zip` with a matching `SurgeQuota-1.4.1-10-arm64.zip.sha256` checksum. It is ad-hoc signed and has not been notarized by Apple.
+
+**Before upgrading from 1.3.0**, [back up the old app and the entire data folder](README.en.md#upgrade-and-uninstall). Plans, settings and usage carry over. If you save the ledger in 1.3.0 after rolling back, opt in to automatic adjustments again when you upgrade.
+
+- **Diagnostics** — Distinguish installation, CLI availability, version and connection issues. Assistants can get a reason and minimum version when source discovery fails.
+- **Subscription usage** — Confirm Chinese or English usage text during import and manual checks. Byte counts in response headers take priority. Providers may mix GB and GiB. For shared subscriptions, the app only meters traffic through Surge on this Mac.
+- **[Automatic adjustments](README.en.md#automatically-adjust-usage)** — Off by default for each plan. Enabling records only the update time. After a successful manual or scheduled update in Surge, the app may make one extra request, at most once per source every 24 hours. Each cycle requires a successful update more than one hour after reset. Only verified small increases of up to 1% of the allowance apply automatically. Decreases, larger differences and changes in depletion status require confirmation.
+- **Update times** — Fixed a problem enabling automatic adjustments with the Surge Mac 6.13.1 resource list. Separate messages explain an unrecognized format and a missing valid update time.
 
 ### 1.3.0 (build 8) · 2026-12-26
 

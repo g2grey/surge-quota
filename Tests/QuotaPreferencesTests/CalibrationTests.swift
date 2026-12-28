@@ -265,3 +265,20 @@ final class CalibrationTests: XCTestCase {
         XCTAssertEqual(clears, 1)
     }
 }
+
+extension CalibrationTests {
+    @MainActor func testAutomaticControlsNeverTrapAnEnabledPlan() {
+        var plan = Plan()
+        plan.groupIDs = ["g"]
+        plan.name = "Lake"
+        plan.quota = 500_000_000_000
+        var draft = PlanDraft(plan)
+        XCTAssertTrue(draft.canEnableAutomatic(plan, host: "test.invalid", calibrated: true))
+        XCTAssertFalse(draft.canEnableAutomatic(plan, host: nil, calibrated: true))
+        XCTAssertFalse(draft.canEnableAutomatic(plan, host: "test.invalid", calibrated: false))
+        draft.reading = "0"
+        XCTAssertFalse(draft.canEnableAutomatic(plan, host: "test.invalid", calibrated: true))
+        XCTAssertTrue(AutomaticSection.canToggle(enabled: true, eligible: false, saving: false))
+        XCTAssertFalse(AutomaticSection.canToggle(enabled: false, eligible: false, saving: false))
+    }
+}

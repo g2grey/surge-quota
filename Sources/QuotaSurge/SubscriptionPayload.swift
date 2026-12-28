@@ -5,6 +5,7 @@ import QuotaCore
 struct SubscriptionPayload: Sendable {
     let names: Set<String>
     let title: String?
+    let suggestion: TextUsage?
     let quota: Int64?
     let used: Int64?
     let overLimit: Bool
@@ -12,11 +13,12 @@ struct SubscriptionPayload: Sendable {
 
     init(body: Data, userInfo: String?, title: String?) throws {
         guard let text = String(data: body, encoding: .utf8) else { throw SurgeError.incompatible }
-        let names = Self.proxyNames(text)
+        var labels: [String] = []
+        let names = Self.proxyNames(text, labels: &labels)
         guard !names.isEmpty else { throw SurgeError.incompatible }
         self.names = names
         self.title = Self.suggestion(title).flatMap { names.contains($0) ? nil : $0 }
-        let values = Self.byteCounts(userInfo)
+        let (values, valid) = Self.byteCounts(userInfo)
         expirySeconds = values["expire"]
         quota = values["total"].flatMap { $0 > 0 ? $0 : nil }
         if let quota, let upload = values["upload"], let download = values["download"] {
@@ -27,6 +29,7 @@ struct SubscriptionPayload: Sendable {
             overLimit = false
             used = nil
         }
+        suggestion = used == nil && valid ? TextExtractor.parse(labels, quota: quota) : nil
     }
 
     /// Existing-plan calibration is stricter than the initial import. An absent
@@ -44,17 +47,24 @@ struct SubscriptionPayload: Sendable {
         "trojan", "hysteria2", "tuic", "tuic-v5", "wireguard", "ssh", "anytls", "tailscale", "external"
     ]
 
-    private static func proxyNames(_ text: String) -> Set<String> {
+    private static func proxyNames(_ text: String, labels: inout [String]) -> Set<String> {
         var names = Set<String>()
         var section: String?
         let padding = CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\u{feff}"))
         for raw in text.split(whereSeparator: \.isNewline) {
             let line = raw.trimmingCharacters(in: padding)
+            if labels.count <= 4096, (section == nil || section == "[proxy]"), line.utf8.count <= 164,
+               let marker = ["#", "//", ";"].first(where: { line.hasPrefix($0) }) {
+                labels.append(String(line.dropFirst(marker.count)))
+            }
             guard !line.isEmpty, !line.hasPrefix("#"), !line.hasPrefix("//"), !line.hasPrefix(";") else { continue }
             if line.hasPrefix("<") { return [] }
             if line.hasPrefix("["), line.hasSuffix("]"), !line.contains("=") {
                 // A standalone list has no sections. Once sections appear, ignore everything outside [Proxy].
-                if section == nil { names.removeAll() }
+                if section == nil {
+                    names.removeAll()
+                    labels.removeAll()
+                }
                 section = line.lowercased()
                 continue
             }
@@ -66,12 +76,16 @@ struct SubscriptionPayload: Sendable {
                   !rhs[rhs.index(after: comma)...].trimmingCharacters(in: .whitespaces).isEmpty,
                   !Ownership.isBuiltIn(name), !name.contains("://") else { continue }
             names.insert(name)
+            if labels.count <= 4096, name.utf8.count <= 160 { labels.append(name) }
         }
+        if labels.count > 4096 { labels = [] }
         return names
     }
 
-    private static func byteCounts(_ header: String?) -> [String: Int64] {
-        guard let header, header.utf8.count <= 4096 else { return [:] }
+    private static func byteCounts(_ header: String?) -> ([String: Int64], Bool) {
+        guard let header else { return (["expire": 0], true) }
+        guard header.utf8.count <= 4096, !header.contains(","), !header.contains(where: \.isNewline) else { return ([:], false) }
+        var valid = true
         var seen = Set<String>()
         var values = ["expire": Int64(0)]
         for part in header.split(separator: ";") {
@@ -79,13 +93,15 @@ struct SubscriptionPayload: Sendable {
             let key = pair[0].trimmingCharacters(in: .whitespaces).lowercased()
             guard ["total", "upload", "download", "expire"].contains(key) else { continue }
             guard seen.insert(key).inserted, pair.count == 2 else {
+                valid = false
                 values.removeValue(forKey: key)
                 continue
             }
             let value = pair[1].trimmingCharacters(in: .whitespaces)
             values[key] = value.utf8.allSatisfy({ (48...57).contains($0) }) ? Int64(value) : nil
+            if values[key] == nil || (key == "total" && values[key] == 0) { valid = false }
         }
-        return values
+        return (values, valid)
     }
 
     private static func suggestion(_ header: String?) -> String? {

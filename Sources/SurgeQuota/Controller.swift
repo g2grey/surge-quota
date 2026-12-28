@@ -18,6 +18,11 @@ struct UserError: LocalizedError {
 @MainActor
 final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, ObservableObject {
     private let client: SurgeClient
+    private(set) var automatic: AutomaticCoordinator!
+    var canAutomate: Bool {
+        !closing && !suspended && !editing && problem == nil && lastSuccess != nil &&
+        !preferences.isEditing && preferences.quick == nil && provider == nil && !preferences.bridge.busy
+    }
     private var agentServer: AgentServer?
     private var directory: URL?
     private var tickets = CalibrationTickets()
@@ -33,6 +38,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
     private var rate = RefreshRate()
     private var lastRun = Date.distantPast
     private var failures = 0
+    private var emptyConnection: String?
     @Published private var editing = false
     @Published private var closing = false
     @Published private var suspended = false
@@ -82,6 +88,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         let journal = try await Task.detached { try Journal(file: file) }.value
         self.journal = journal
         self.directory = directory
+        automatic = AutomaticCoordinator(owner: self, client: client, journal: journal)
         configurePreferences()
         configureProvider()
         apply(await journal.current())
@@ -101,6 +108,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
 
     func stopServices() {
         closing = true
+        automatic?.suspend()
         checker?.suspend()
         agentServer?.stop()
         tickets = CalibrationTickets()
@@ -179,7 +187,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let journal else { return .terminateNow }
+        guard journal != nil else { return .terminateNow }
         guard sender.modalWindow == nil, access.quit != .blocked else { NSSound.beep(); return .terminateCancel }
         if access.quickDirty {
             pending = .quit
@@ -193,10 +201,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
             await checking?.value
             await checker?.finishPendingChanges()
             await importing?.value
-            await watcher?.value
-            await request?.value
             do {
-                try await journal.flush()
+                try await finishServices()
                 sender.reply(toApplicationShouldTerminate: true)
             } catch {
                 let alert = NSAlert()
@@ -217,8 +223,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         return .terminateLater
     }
 
+    // Called after stopServices. The automatic task can itself be waiting for a
+    // regular sample, so drain both before the final journal write.
+    func finishServices() async throws {
+        await watcher?.value
+        await request?.value
+        await automatic?.wait()
+        try await journal?.flush()
+    }
+
     @objc private func willSleep() {
         suspended = true
+        automatic?.suspend()
         checker?.suspend()
         tickets = CalibrationTickets()
         _ = preferences.cancelProvider?()
@@ -315,7 +331,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         }
         let connection: String
         if state.ledger.plans.isEmpty {
-            connection = problem ?? (preferences.nodes.isEmpty
+            connection = problem ?? emptyConnection ?? (preferences.nodes.isEmpty
                 ? tr("添加套餐后开始监测", "Monitoring starts after adding a plan")
                 : tr("已读取本机节点", "Local proxies loaded"))
         } else {
@@ -419,6 +435,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         preferences.closeQuick()
         if popover.isShown { popover.performClose(nil) }
         updateSystemStatus()
+        if state.ledger.plans.isEmpty, emptyConnection == nil, problem == nil {
+            checkEmptyInstallation(requireRunning: false)
+        }
         if let window, window.contentViewController != nil,
            access.keepEditor || (editID == nil && !add && !list) {
             if access.keepEditor { showBusyHint() }
@@ -486,6 +505,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         revision = updated.revision
         state = updated.state
         preferences.editVersions = updated.editVersions
+        automatic?.sync(state, sample: sample, versions: updated.editVersions)
         if !state.options.cliWrite { tickets = CalibrationTickets() }
         if let sample {
             if var check = provider, check.progress != nil {
@@ -520,7 +540,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
             problem = nil
             preferences.nodes = []
             failures = 0
-        } else { startWatcher() }
+        } else {
+            emptyConnection = nil
+            startWatcher()
+        }
         redraw()
         for notice in updated.notices { notify(notice) }
     }
@@ -563,6 +586,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
                 try Task.checkCancellation()
                 if catalogOnly {
                     preferences.nodes = sample.nodes
+                    emptyConnection = sample.nodes.isEmpty
+                        ? tr("已连接本机 Surge，未找到节点", "Connected to Surge. No proxies found.")
+                        : tr("已读取本机节点", "Local proxies loaded")
                     problem = nil
                     failures = 0
                     redraw()
@@ -572,14 +598,17 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
                 guard let snapshot = try await journal.record(sample, revision: expected, boundary: boundary) else { return }
                 apply(snapshot, sample: sample)
                 recordedAt = sample.date
+                automatic.didSample()
                 if degraded, let speeds = try? await client.speeds(), !Task.isCancelled {
                     updateRate(speeds)
                 }
             } catch {
                 if !Task.isCancelled, revision == expected {
+                    automatic.suspend()
                     resets.failed()
                     failures = min(6, failures + 1)
                     problem = Self.message(error)
+                    if catalogOnly { emptyConnection = problem }
                     redraw()
                 }
             }
@@ -638,24 +667,65 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         }
     }
 
+    private func checkEmptyInstallation(requireRunning: Bool = true) {
+        guard state.ledger.plans.isEmpty else { return }
+        problem = nil
+        do {
+            try client.checkInstallation(requireRunning: requireRunning)
+            emptyConnection = tr("已找到 Surge Mac", "Found Surge Mac")
+        } catch { emptyConnection = Self.message(error) }
+        redraw()
+    }
+
+    private func scan(_ operation: () async throws -> (rows: [ImportCandidate], nodes: [Node])) async throws -> [ImportCandidate] {
+        do {
+            let result = try await operation()
+            try Task.checkCancellation()
+            preferences.nodes = result.nodes
+            if state.ledger.plans.isEmpty {
+                problem = nil
+                emptyConnection = result.rows.isEmpty
+                    ? tr("已连接本机 Surge，未找到可独立导入的订阅", "Connected to Surge. No separate subscriptions found.")
+                    : tr("已连接本机 Surge", "Connected to Surge")
+                redraw()
+            }
+            return result.rows
+        } catch {
+            if !Task.isCancelled, state.ledger.plans.isEmpty, error is SurgeError {
+                problem = nil
+                emptyConnection = Self.message(error)
+                redraw()
+            }
+            throw error
+        }
+    }
+
     private func configurePreferences() {
+        preferences.onInteraction = { [weak self] in self?.automatic.interrupt() }
+        preferences.bridge.onAutomatic = { [weak self] id, stamp, enabled in
+            guard let self else { throw CancellationError() }
+            do { try await self.setAutomatic(id, stamp: stamp, enabled: enabled) }
+            catch let error as UserError { throw error }
+            catch let diagnostic as SurgeError { throw UserError(Self.message(diagnostic)) }
+            catch { throw UserError(AutomaticCoordinator.changed) }
+        }
+        preferences.diagnostic = { $0 is SurgeError ? Self.message($0) : nil }
+        preferences.onCheckInstallation = { [weak self] in self?.checkEmptyInstallation() }
         preferences.onDiscover = { [weak self] in
             guard let self else { throw CancellationError() }
-            let result = try await self.client.discover()
-            try Task.checkCancellation()
-            self.preferences.nodes = result.nodes
-            return result.rows
+            return try await self.scan { try await self.client.discover() }
         }
         preferences.onReadUsage = { [weak self] ids in
             guard let self else { throw CancellationError() }
+            await self.automatic.wait()
+            try Task.checkCancellation()
             return try await self.client.readUsage(ids)
         }
         preferences.onReadLink = { [weak self] text in
             guard let self else { throw CancellationError() }
-            let result = try await self.client.readLink(text)
+            await self.automatic.wait()
             try Task.checkCancellation()
-            self.preferences.nodes = result.nodes
-            return result.rows
+            return try await self.scan { try await self.client.readLink(text) }
         }
         preferences.onImport = { [weak self] selections in
             guard let self else { throw CancellationError() }
@@ -729,11 +799,50 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         }
     }
 
+    /// Only the local journal transaction is exclusive. Finish a racing regular
+    /// sample first, then build the edit on the main actor using its latest bytes.
+    func commitAutomatic(stamp: EditStamp, build: () throws -> AutomaticReading) async throws -> AdjustmentRules.Action {
+        guard canAutomate, let journal else { throw CancellationError() }
+        await request?.value
+        try Task.checkCancellation()
+        guard canAutomate else { throw CancellationError() }
+        let reading = try build()
+        editing = true
+        nextTick?.cancel()
+        defer { editing = false; schedule() }
+        let updated = try await journal.edit(.automatic(reading), now: Date(), stamp: stamp)
+        apply(updated)
+        guard let action = updated.action else { throw LedgerError.staleEdit }
+        return action
+    }
+
+    func confirmAutomatic(_ review: AutomaticReview) async throws {
+        try await perform(stamp: review.stamp, feedback: .panel(panelSession)) {
+            let sample = try await client.prepareCalibration(review.source, plans: state.ledger.plans)
+            let latestUpdate = try await automatic.updateTime(for: review.grant.resource)
+            guard !preferences.isEditing, preferences.quick == nil, !preferences.bridge.busy else {
+                throw UserError(tr("请稍后重试", "Please try again shortly"), code: .busy)
+            }
+            guard let latest = automatic.reviews[review.id], latest.update == review.update,
+                  latestUpdate == review.update, latest.valid(at: Date()),
+                  problem == nil,
+                  let plan = state.ledger.plans.first(where: { $0.id == review.id }),
+                  state.ledger.accounts[plan.id]?.grant == review.grant,
+                  state.ledger.accounts[plan.id]?.uncertain == false,
+                  !conflicts.contains(plan.id), !missing.contains(plan.id),
+                  !preferences.bridge.paused.contains(plan.id),
+                  var progress = latest.progress else { throw LedgerError.staleEdit }
+            try progress.observe(sample, plans: state.ledger.plans)
+            return .save(plan, progress.used, sample)
+        }
+    }
+
     private func perform(stamp: EditStamp? = nil, allowTruncation: Bool = false,
                          feedback: FeedbackTarget? = nil, _ build: () async throws -> Edit) async throws {
         guard !editing, !closing, !suspended, let journal else {
             throw UserError(tr("请稍后重试", "Please try again shortly"), code: .busy)
         }
+        automatic?.interrupt()
         editing = true
         nextTick?.cancel()
         defer { editing = false; schedule() }
@@ -756,6 +865,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
             apply(updated, sample: sample)
             if let feedback, let result = updated.calibration { showFeedback(result, in: feedback) }
             if let sample { resets.finished(sampled: sample.date, at: Date()) }
+        } catch let error as UserError {
+            throw error
         } catch LedgerError.truncation {
             lastRun = .distantPast
             throw UserError(tr("最新用量超过新额度。请刷新并重新确认。", "Usage now exceeds the new allowance. Refresh and confirm again."))
@@ -819,10 +930,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         if let detail = error as? UserError { return detail.localizedDescription }
         if let surge = error as? SurgeError {
             switch surge {
-            case .offline: return tr("无法连接，请检查 Surge 是否运行", "Check that Surge is running")
-            case .unavailable: return tr("未找到 Surge Mac 命令行工具", "Surge CLI not found")
-            case .timeout: return tr("Surge 响应超时，稍后自动重试", "Surge timed out · retrying")
-            case .incompatible: return tr("无法识别统计格式，请检查 Surge 版本", "Unrecognized statistics · check Surge version")
+            case .notFound: return tr("未找到 Surge Mac。请先安装并打开。", "Surge Mac wasn’t found. Install and open it.")
+            case .multiple: return tr("找到多个 Surge 副本。请只打开要使用的版本，再重新检查。", "Multiple copies found. Open only the desired copy and check again.")
+            case .old(let v): return tr("当前为 \(v)。从 Surge 导入需要 6.11.0 或更高版本。", "You have \(v). Import requires Surge Mac 6.11.0 or later.")
+            case .missing: return tr("未找到 Surge 自带的命令行工具。请更新或重新安装官方版本。", "The bundled CLI is missing. Update or reinstall Surge Mac.")
+            case .stopped: return tr("Surge 尚未运行。请打开后重试。", "Surge isn’t running. Open it and try again.")
+            case .command: return tr("Surge 未能完成此操作。请核对版本和运行状态后重试。", "Command failed. Check the Surge version and running status.")
+            case .offline: return tr("无法连接 Surge。请确认 Surge 已启动，然后重试。", "Can’t connect to Surge. Make sure it has started, then try again.")
+            case .unavailable: return tr("无法运行 Surge 自带的命令行工具。请检查安装是否完整。", "The bundled Surge CLI can’t run. Check your installation.")
+            case .timeout: return tr("Surge 响应超时，请稍后重试。", "Surge timed out. Try again later.")
+            case .incompatible: return tr("无法识别返回内容，请检查 Surge 版本。", "Unrecognized response. Check your Surge version.")
             }
         }
         if error is StorageError { return tr("无法保存，请检查磁盘和目录权限", "Cannot save. Check disk space and permissions.") }
@@ -839,6 +956,39 @@ extension Controller {
         return plan
     }
 
+    private func setAutomatic(_ id: UUID, stamp: EditStamp, enabled: Bool) async throws {
+        let bridge = preferences.bridge
+        if !enabled {
+            bridge.paused.insert(id)
+            automatic.revoke(id)
+            do {
+                try await perform { .authorize(id, nil, nil) }
+                bridge.paused.remove(id)
+            } catch {
+                throw UserError(tr("本次运行已暂停自动校准。请在重启前重试关闭。",
+                                   "Paused for this session. Retry turning this off before restarting."))
+            }
+            return
+        }
+        guard let check = provider, check.stamp == stamp, !bridge.dirty, check.progress == nil else {
+            throw UserError(AutomaticCoordinator.changed)
+        }
+        let plan = try eligiblePlan(id, stamp)
+        let source = try await client.providerSource(for: id, plans: state.ledger.plans)
+        guard source == check.source else { throw UserError(AutomaticCoordinator.changed) }
+        let baseline = try await automatic.updateTime(for: source.resource)
+        try await perform(stamp: stamp) {
+            guard self.provider?.source == source, !bridge.dirty, !self.conflicts.contains(id),
+                  !self.missing.contains(id), self.state.ledger.accounts[id]?.calibrated == true,
+                  self.state.ledger.accounts[id]?.uncertain == false else {
+                throw UserError(tr("请先核对节点归属和本期用量。", "Verify proxy matching and usage first."))
+            }
+            return .authorize(id, AutoGrant(resource: source.resource, groups: plan.groupIDs), baseline)
+        }
+        bridge.autoMessage[id] = baseline <= Cycle(plan: plan, at: Date()).start.addingTimeInterval(3600)
+            ? AutomaticCoordinator.waitForCycle : nil
+    }
+
     private func configureProvider() {
         preferences.onProviderClear = { [weak self] in self?.provider = nil }
         preferences.onProviderHost = { [weak self] id, stamp in
@@ -851,6 +1001,8 @@ extension Controller {
                 _ = try self.eligiblePlan(id, stamp)
                 self.provider = ProviderCheck(source: source, stamp: stamp)
                 return source.host
+            } catch let diagnostic as SurgeError {
+                throw UserError(Self.message(diagnostic))
             } catch {
                 throw UserError(tr("当前来源或节点归属无法核实，请手动校准。",
                                    "Can't verify the current source and proxies. Enter usage manually."))
@@ -858,6 +1010,9 @@ extension Controller {
         }
         preferences.onProviderRead = { [weak self] id in
             guard let self, var check = self.provider else { throw CancellationError() }
+            self.automatic.interrupt()
+            await self.automatic.wait()
+            try Task.checkCancellation()
             do {
                 _ = try self.eligiblePlan(id, check.stamp)
                 let reading = try await self.client.readProvider(check.source, plans: self.state.ledger.plans)
@@ -875,6 +1030,14 @@ extension Controller {
                 self.provider = check
                 return ProviderPreview(used: reading.used, overLimit: reading.overLimit,
                                        date: reading.anchor.date, localUsed: local)
+            } catch ImportError.allowance {
+                throw UserError(tr("总额度不一致，请核对 GB 和 GiB。", "Allowances differ. Check GB and GiB."))
+            } catch ImportError.incomplete {
+                throw UserError(tr("服务商未提供完整用量，可手动填写。", "Usage is incomplete. You can enter it manually."))
+            } catch let suggestion as TextUsage {
+                throw suggestion
+            } catch let diagnostic as SurgeError {
+                throw UserError(Self.message(diagnostic))
             } catch {
                 throw UserError(tr("无法核实本期用量、有效期或总额度，请手动校准。",
                                    "Couldn't verify usage, expiry or allowance. Enter usage manually."))

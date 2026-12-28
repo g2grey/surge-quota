@@ -26,6 +26,7 @@ extension PlanDraft {
 /// Resolving a host is local. Only the Read button may enter the network phase.
 @MainActor
 final class ProviderSession: ObservableObject {
+    @Published private(set) var suggestion: TextUsage?
     @Published private(set) var host: String?
     @Published private(set) var preview: ProviderPreview?
     @Published private(set) var message: String?
@@ -67,6 +68,7 @@ final class ProviderSession: ObservableObject {
                      operation: @escaping @MainActor () async throws -> Void) {
         let session = submitting ? model.editor : nil
         if let session { model.report(session, busy: true) }
+        suggestion = nil
         message = nil
         task = Task {
             defer {
@@ -80,7 +82,8 @@ final class ProviderSession: ObservableObject {
                 model.onProviderClear()
                 host = nil
                 preview = nil
-                message = error.localizedDescription
+                if let text = error as? TextUsage { suggestion = text }
+                else { message = error.localizedDescription }
             }
             if !Task.isCancelled { task = nil }
         }
@@ -95,6 +98,7 @@ final class ProviderSession: ObservableObject {
         host = nil
         preview = nil
         previous = nil
+        suggestion = nil
         message = nil
         return pending
     }

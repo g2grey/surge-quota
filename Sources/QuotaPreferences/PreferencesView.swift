@@ -38,6 +38,9 @@ public final class PreferencesModel: ObservableObject {
     public var onOrder: @MainActor ([UUID]) async throws -> Void = { _ in throw CancellationError() }
     public var onClearAppearances: @MainActor () async throws -> Void = { throw CancellationError() }
     public var onOptions: @MainActor (Options) async throws -> Void = { _ in throw CancellationError() }
+    public var onInteraction: @MainActor () -> Void = {}
+    public var onCheckInstallation: @MainActor () -> Void = {}
+    public var diagnostic: (Error) -> String? = { _ in nil }
     public var onRetry: @MainActor () -> Void = {}
     public var onDiscover: @MainActor () async throws -> [ImportCandidate] = { throw CancellationError() }
     public var onReadUsage: @MainActor (Set<String>) async throws -> [ImportCandidate] = { _ in throw CancellationError() }
@@ -58,6 +61,7 @@ public final class PreferencesModel: ObservableObject {
         guard !isEditing, quick == nil, !bridge.busy, !bridge.confirming else { return nil }
         let session = EditorSession()
         if bridge.feedback != nil { bridge.feedback = nil }
+        onInteraction()
         editor = session
         return session
     }
@@ -608,8 +612,11 @@ public struct PreferencesView: View {
 }
 
 struct ConnectionBar: View {
+    @State private var showingHelp = false
     @ObservedObject var model: PreferencesModel
     var busy: Bool
+    var choosingNodes = false
+    private var installationOnly: Bool { model.plans.isEmpty && !choosingNodes }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -618,9 +625,19 @@ struct ConnectionBar: View {
             Text(model.connection.isEmpty ? tr("正在检查连接…", "Checking connection…") : model.connection)
                 .lineLimit(2).help(model.connection)
             Spacer()
-            Button(tr("重试", "Retry"), systemImage: "arrow.clockwise", action: model.onRetry)
+            Button(tr("查看帮助", "Help")) { showingHelp.toggle() }
+                .popover(isPresented: $showingHelp) {
+                    Text(tr("请只打开一个 Surge Mac 副本。导入需要 6.11.0 或更高版本，使用应用内置工具，无需安装 Skill 或设置 PATH。",
+                            "Open one copy of Surge Mac. Import needs 6.11.0 or later and uses its bundled CLI. No skill or PATH change is needed."))
+                        .frame(width: 260).padding()
+                }
+            Button(installationOnly ? tr("重新检查", "Check again") : tr("重试", "Retry"), systemImage: "arrow.clockwise",
+                   action: {
+                       if installationOnly { model.onCheckInstallation() } else { model.onRetry() }
+                   })
                 .buttonStyle(.borderless)
-                .help(tr("重新读取本机统计，不更新订阅。", "Read local counters again without refreshing subscriptions."))
+                .help(installationOnly ? tr("检查安装和运行状态", "Check installation and running status")
+                      : tr("重新读取本机统计，不更新订阅。", "Read local counters without refreshing subscriptions."))
         }
         .font(.callout)
         .foregroundStyle(.secondary)

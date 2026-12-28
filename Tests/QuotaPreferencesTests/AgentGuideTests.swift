@@ -18,6 +18,7 @@ final class AgentGuideTests: XCTestCase {
                 XCTAssertTrue(text.contains(chinese ? "查一次本机摘要" : "Check once"))
                 XCTAssertTrue(text.contains(chinese ? "云端" : "cloud"))
                 XCTAssertTrue(text.contains(chinese ? "不要排错" : "Do not troubleshoot"))
+                if guide == .add { XCTAssertTrue(text.contains(chinese ? "最低版本" : "minimum version")) }
                 XCTAssertTrue(text.contains(chinese ? "留空" : "blank"))
                 for location in [nil, "/Users/private/Applications/App", "/Applications/Bad $(echo private).app", path + "2"] {
                     let manual = guide.prompt(at: location, chinese: chinese)

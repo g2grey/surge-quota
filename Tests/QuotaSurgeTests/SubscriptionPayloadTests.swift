@@ -73,3 +73,45 @@ private func payload(_ header: String?, title: String? = nil) throws -> Subscrip
     }
     #expect(try payload(nil, title: "  North Bay ").title == "North Bay")
 }
+
+@Test func textOnlySuggestionsRequireConsistentLabeledAmounts() throws {
+    func parse(_ fields: [String], _ header: String? = nil) throws -> SubscriptionPayload {
+        let body = (["Edge"] + fields).map { $0 + " = ss, proxy.invalid, 443" }.joined(separator: "\n")
+        return try SubscriptionPayload(body: Data(body.utf8), userInfo: header, title: nil)
+    }
+    for label in ["剩余流量 80 GiB", "剩餘流量：８０ ＧｉＢ", "80 GiB left"] {
+        let value = try parse([label])
+        #expect(value.used == nil)
+        #expect(value.suggestion?.usage(quota: 100 << 30) == 20 << 30)
+        #expect(value.suggestion?.usage(quota: 79 << 30) == nil)
+    }
+    #expect(try parse(["Used 20 GiB / 100 GiB"]).suggestion?.total?.bytes == 100 << 30)
+    #expect(try parse(["Upload 1,234.5 MB", "下載 1 GB"]).suggestion?.usage(quota: 3_000_000_000) == 2_234_500_000)
+    for fields in [["20 GB / 100 GB"], ["20 GiB/s left"], ["Node 2"], ["Restante 80 GB"], ["Used 1,2 GB"],
+                   ["Used 1 TB x2"], ["Used 5%"], ["Used 1 GB", "已用 2 GB"], ["Used 1 GB / 5 GB", "3 GB left"]] {
+        #expect(try parse(fields).suggestion == nil)
+    }
+    for header in ["total=1;total=1", "upload=2;download=-1", "upload=0;upload=0", "total=100.0"] {
+        #expect(try parse(["Used 4 GiB"], header).suggestion == nil)
+    }
+    let valid = try parse(["Used 4 GiB", "已用 2 GB"], "DOWNLOAD = 2; other=1; Upload=3; TOTAL=10")
+    #expect(valid.used == 5 && valid.suggestion == nil)
+    #expect(try parse(["Used 4 GB / 10 GB"], "total=10737418240").suggestion == nil)
+}
+
+@Test func sectionedCommentsAndMergedHeaders() throws {
+    let body = Data("""
+    # Used 8 GB
+    [General]
+    ; Used 7 GB
+    [Proxy]
+    // Used 2 GB
+    Edge = ss, edge.invalid, 123
+    [Rule]
+    # Used 6 GB
+    """.utf8)
+    let result = try SubscriptionPayload(body: body, userInfo: nil, title: nil)
+    #expect(result.suggestion?.usage(quota: 9_000_000_000) == 2_000_000_000)
+    let merged = try SubscriptionPayload(body: body, userInfo: "total=9; upload=1, download=2", title: nil)
+    #expect(merged.used == nil && merged.suggestion == nil)
+}

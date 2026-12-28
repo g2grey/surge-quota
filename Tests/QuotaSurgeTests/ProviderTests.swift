@@ -149,7 +149,7 @@ private actor Requests {
     try "Sea Left [POLICY-NAME::a::IN]:".write(to: rendered, atomically: true, encoding: .utf8)
 
     try map.replacingOccurrences(of: "beta", with: "gamma").write(to: catalog, atomically: true, encoding: .utf8)
-    await #expect(throws: ImportError.self) { try await client.prepareCalibration(source, plans: [plan]) }
+    await #expect(throws: ImportError.mismatch) { try await client.prepareCalibration(source, plans: [plan]) }
     let ambiguous = map.replacingOccurrences(of: "Sea Right", with: "Sea Left")
     try ambiguous.write(to: catalog, atomically: true, encoding: .utf8)
     await #expect(throws: ImportError.self) { try await client.providerSource(for: plan.id, plans: [plan]) }
@@ -159,6 +159,27 @@ private actor Requests {
         try changed.write(to: profile, atomically: true, encoding: .utf8)
         return await requests.fetch(url)
     }
-    await #expect(throws: ImportError.self) { try await swapping.readProvider(source, plans: [plan]) }
+    await #expect(throws: ImportError.changedSource) { try await swapping.readProvider(source, plans: [plan]) }
     #expect(await requests.count == 2)
+}
+
+@Test func manualTextCandidateNeverBecomesAByteReading() async throws {
+    var plan = coast()
+    plan.quota = 100 << 30
+    let scan = SourceScan(section: section, nodes: members)
+    let source = try scan.provider(for: plan.id, plans: [plan])
+    do {
+        _ = try await scan.providerUsage(source) { _ in
+            reply("", names: ["Left", "Right", "剩餘流量 80 GiB"])
+        }
+        Issue.record("Text must require an explicit fill action")
+    } catch let text as TextUsage {
+        #expect(text.usage(quota: plan.quota) == 20 << 30)
+    }
+    await #expect(throws: ImportError.allowance) {
+        try await scan.providerUsage(source) { _ in reply("total=100;upload=1;download=1") }
+    }
+    await #expect(throws: ImportError.incomplete) {
+        try await scan.providerUsage(source) { _ in reply("upload=1") }
+    }
 }

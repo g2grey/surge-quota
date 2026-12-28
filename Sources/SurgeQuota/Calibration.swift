@@ -30,8 +30,8 @@ struct UsageProgress {
     }
 
     mutating func observe(_ sample: Sample, plans: [Plan]) throws {
-        guard sample.date >= last, Cycle(plan: plan, at: sample.date) == cycle,
-              try Self.members(plan, in: plans, sample: sample) == members else { throw ImportError.changedSource }
+        guard sample.date >= last, Cycle(plan: plan, at: sample.date) == cycle else { throw ImportError.changedSource }
+        guard try Self.members(plan, in: plans, sample: sample) == members else { throw ImportError.conflict }
         let next = sample.counters.filter { members.contains($0.value.nodeID) }
         guard next.count == counters.count else { throw ImportError.changedSource }
         var total = used

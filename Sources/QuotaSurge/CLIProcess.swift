@@ -3,7 +3,23 @@ import Darwin
 import Foundation
 
 public enum SurgeError: Error, Equatable, Sendable {
-    case unavailable, offline, incompatible, timeout
+    case unavailable, offline, incompatible, timeout, notFound, multiple, missing, stopped, command
+    case old(String)
+
+    public var reason: String {
+        switch self {
+        case .notFound: "surgeNotFound"
+        case .multiple: "multipleSurgeCopies"
+        case .old: "surgeVersionTooOld"
+        case .missing: "surgeCLIMissing"
+        case .unavailable: "surgeCLIUnusable"
+        case .stopped: "surgeNotRunning"
+        case .offline: "connectionFailed"
+        case .command: "commandFailed"
+        case .timeout: "timeout"
+        case .incompatible: "incompatibleResponse"
+        }
+    }
 }
 
 /// Read-only commands only. Raw output and parsing diagnostics never escape this module.
@@ -12,21 +28,36 @@ struct CLIProcess: Sendable {
     let timeout: TimeInterval
     private static let bundleID = "com.nssurge.surge-mac"
 
-    @MainActor private static func installedCLI() throws -> URL {
-        let candidates = [
+    @MainActor static func installedCLI(importing: Bool, requireRunning: Bool = true) throws -> URL {
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+        guard running.allSatisfy({ $0.bundleURL != nil }) else { throw SurgeError.multiple }
+        let installed = running.isEmpty ? [
             URL(fileURLWithPath: "/Applications/Surge.app"),
-            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Surge.app"),
-            NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
-        ]
-        for case let location? in candidates {
-            let app = location.resolvingSymlinksInPath()
-            let tool = app.appendingPathComponent("Contents/Applications/surge-cli")
-            guard Bundle(url: app)?.bundleIdentifier == bundleID,
-                  tool.resolvingSymlinksInPath().path == tool.path,
-                  FileManager.default.isExecutableFile(atPath: tool.path) else { continue }
-            return tool
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Surge.app")
+        ] + NSWorkspace.shared.urlsForApplications(withBundleIdentifier: bundleID) : []
+        return try resolve(installed: installed, running: running.compactMap(\.bundleURL),
+                           importing: importing, requireRunning: requireRunning)
+    }
+
+    static func resolve(installed: [URL], running: [URL], importing: Bool, requireRunning: Bool) throws -> URL {
+        let candidates = (running.isEmpty ? installed : running).map { $0.resolvingSymlinksInPath() }
+        let apps = Set(candidates.filter { Bundle(url: $0)?.bundleIdentifier == bundleID })
+        if !running.isEmpty, apps.count != Set(candidates).count { throw SurgeError.multiple }
+        guard let app = apps.first else { throw SurgeError.notFound }
+        guard apps.count == 1 else { throw SurgeError.multiple }
+        let tool = app.appendingPathComponent("Contents/Applications/surge-cli")
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: tool.path) else { throw SurgeError.missing }
+        guard tool.resolvingSymlinksInPath().path == tool.path,
+              (try? tool.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              fm.isExecutableFile(atPath: tool.path) else { throw SurgeError.unavailable }
+        if importing, let version = Bundle(url: app)?.infoDictionary?["CFBundleShortVersionString"] as? String,
+           version.range(of: #"^[0-9]{1,5}\.[0-9]{1,5}(?:\.[0-9]{1,5})?$"#, options: .regularExpression) != nil,
+           version.compare("6.11", options: .numeric) == .orderedAscending {
+            throw SurgeError.old(version)
         }
-        throw SurgeError.unavailable
+        if requireRunning && running.isEmpty { throw SurgeError.stopped }
+        return tool
     }
 
     func dump(_ args: [String]) async throws -> Data {
@@ -39,10 +70,21 @@ struct CLIProcess: Sendable {
 
     private func read(_ args: [String], frame: (@Sendable (Data) throws -> Void)?) async throws -> Data {
         let url: URL
-        if let executable { url = executable } else { url = try await Self.installedCLI() }
+        let importing = args.first == "profile" || args.contains("external-resource")
+        if let executable { url = executable } else { url = try await Self.installedCLI(importing: importing) }
         let cancellation = Cancellation()
         // Pipe polling and child reaping must not block the main thread or the cooperative executor.
-        return try await withTaskCancellationHandler {
+        do {
+            return try await execute(url, args, cancellation, frame)
+        } catch SurgeError.command {
+            if executable == nil { _ = try await Self.installedCLI(importing: importing) }
+            throw SurgeError.command
+        }
+    }
+
+    private func execute(_ url: URL, _ args: [String], _ cancellation: Cancellation,
+                         _ frame: (@Sendable (Data) throws -> Void)?) async throws -> Data {
+        try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .utility).async {
                     continuation.resume(with: Result {
@@ -132,7 +174,12 @@ struct CLIProcess: Sendable {
             usleep(10_000)
         }
         try cancellation.check()
-        guard process.terminationStatus == 0 else { throw SurgeError.offline }
+        guard process.terminationStatus == 0 else {
+            if buffer.count < 4096, String(decoding: buffer, as: UTF8.self).lowercased().contains("connection refused") {
+                throw SurgeError.offline
+            }
+            throw SurgeError.command
+        }
         if let frame, !buffer.isEmpty { try frame(buffer) }
         return buffer
     }

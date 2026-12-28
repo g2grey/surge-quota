@@ -91,6 +91,15 @@ struct AgentResponse: Codable, Sendable {
     var plans: [Reading]?
     var summaries: [Summary]?
     var sources: [Source]?
+    var reason: String?
+    var requiredVersion: String?
+
+    static func discoveryFailure(_ error: Error) -> Self {
+        let diagnostic = error as? SurgeError ?? .command
+        var response = Self(ok: false, error: .unavailable, reason: diagnostic.reason)
+        if case .old = diagnostic { response.requiredVersion = "6.11.0" }
+        return response
+    }
 
     static let saved = Self(ok: true)
     static func error(_ code: AgentFailure) -> Self { Self(ok: false, error: code) }
@@ -156,7 +165,7 @@ enum AgentCLI {
                 AgentResponse.Source(index: offset + 1, matchedNodes: row.matched, canFetch: row.canFetch)
             }
             return AgentResponse(ok: true, sources: sources)
-        } catch { return .error(.unavailable) }
+        } catch { return .discoveryFailure(error) }
     }
 
     private static func emit(_ result: AgentResponse) -> Never {

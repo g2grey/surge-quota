@@ -19,6 +19,7 @@ struct PlanEditor: View {
     @State private var page: Page
     @State private var prompt: Prompt?
     @State private var discard = false
+    @State private var confirmingAutomatic = false
     @State private var saving = false
     @StateObject private var provider = ProviderSession()
 
@@ -70,7 +71,7 @@ struct PlanEditor: View {
             Divider()
             footer
         }
-        .disabled(saving || (provider.preview != nil && provider.task != nil))
+        .disabled(bridge.busy || saving || (provider.preview != nil && provider.task != nil))
         .alert(item: $prompt, content: alert)
         .onAppear {
             guard model.editor === session else { return }
@@ -80,13 +81,16 @@ struct PlanEditor: View {
             }
         }
         .onChange(of: page) { _, page in
-            if model.editor === session, page != .usage { provider.cancel(model) }
+            if model.editor === session, page != .usage {
+                confirmingAutomatic = false
+                provider.cancel(model)
+            }
         }
         .onChange(of: draft) { _, draft in
             model.report(session, dirty: draft.hasChanges(from: original))
             if model.editor === session, !draft.canCheckProvider(original) { provider.cancel(model) }
         }
-        .onChange(of: prompt != nil || discard) { _, showing in model.report(session, confirming: showing) }
+        .onChange(of: prompt != nil || discard || confirmingAutomatic) { _, showing in model.report(session, confirming: showing) }
     }
 
     private var details: some View {
@@ -114,6 +118,8 @@ struct PlanEditor: View {
                     .labelsHidden().pickerStyle(.segmented).frame(width: 115)
                     .help(tr("切换单位换算数值，保持原有字节数。", "Convert units without changing the byte count."))
                 }
+                hint(UsageHelp.units)
+                if isNew { hint(UsageHelp.scope) }
                 hint(tr("1 GiB = 1,073,741,824 字节，1 GB = 1,000,000,000 字节。切换单位时数值会自动换算。",
                         "1 GiB = 1,073,741,824 bytes. 1 GB = 1,000,000,000 bytes. Amounts convert automatically."))
             }
@@ -171,6 +177,13 @@ struct PlanEditor: View {
                     }
                 }
             }
+            let calibrated = old != nil && bridge.issueAt[plan.id] == nil
+            AutomaticSection(bridge: bridge, plan: original, stamp: stamp, host: provider.host,
+                             eligible: stamp != nil && provider.task == nil && provider.preview == nil &&
+                                draft.canEnableAutomatic(original, host: provider.host, calibrated: calibrated),
+                             dirty: draft.hasChanges(from: original), calibrated: calibrated,
+                             resolving: provider.task != nil, previewing: provider.preview != nil,
+                             confirming: $confirmingAutomatic)
             if !isNew {
                 Section { AgentGuideRow(guide: .check) }
             }
@@ -205,6 +218,8 @@ struct PlanEditor: View {
                         .help(tr("填服务商最新读数。未知请留空，零表示确实没有使用或没有余额。", "Enter the latest provider reading. Leave unknown amounts blank. Zero is a real reading."))
                     Text(unit.rawValue)
                 }
+                hint(tr("1 GB 为 1,000,000,000 字节，1 GiB 为 1,073,741,824 字节。手填前请先选单位。",
+                        "1 GB is 1,000,000,000 bytes. 1 GiB is 1,073,741,824 bytes. Choose the unit first."))
                 if let used = draft.used {
                     LabeledContent(tr("校准后已用", "New usage"), value: Amount.display(used, in: unit))
                     LabeledContent(tr("校准后剩余", "New balance"), value: Amount.display(plan.quota - used, in: unit))
@@ -254,6 +269,8 @@ struct PlanEditor: View {
                         LabeledContent(tr("与读取时本机用量之差", "Difference from local reading"),
                                        value: Amount.difference(delta, in: unit))
                     }
+                    hint(UsageHelp.scope)
+                    DisclosureGroup(tr("多设备用量", "Multiple devices")) { hint(UsageHelp.devices) }
                     if preview.overLimit {
                         hint(tr("服务商读数超过总额，将按额度耗尽处理。",
                                 "Usage exceeds the allowance. The balance will be zero."), warning: true)
@@ -279,6 +296,13 @@ struct PlanEditor: View {
                 }
             } else {
                 HStack {
+                    if let text = provider.suggestion {
+                        TextSuggestion(suggestion: text, quota: original.quota, unit: unit) {
+                            guard draft.reading.isEmpty, let used = text.usage(quota: original.quota) else { return }
+                            draft.setRemaining(false)
+                            draft.reading = Amount.text(used, factor: unit.bytes)
+                        }
+                    }
                     if let message = provider.message { hint(message, warning: true) }
                     Spacer()
                     Button(tr("重新核对来源", "Check source again")) { provider.resolve(model, id: id, stamp: stamp) }

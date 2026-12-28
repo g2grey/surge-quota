@@ -123,7 +123,7 @@ struct NodePicker: View {
                     "Groups and prefixes combine. Manual selections take priority. Conflicting proxies are excluded."))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .font(.callout).foregroundStyle(.secondary)
-            ConnectionBar(model: model, busy: false).padding(.horizontal, -20)
+            ConnectionBar(model: model, busy: false, choosingNodes: true).padding(.horizontal, -20)
         }
         .padding(.horizontal, 20).padding(.top, 14)
     }

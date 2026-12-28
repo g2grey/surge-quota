@@ -14,7 +14,9 @@ Surge Quota is an independent open-source app with no affiliation to Surge. It r
 
 ## Install
 
-This guide covers **Surge Quota 1.3.0**. The app requires **Apple silicon** and **macOS 14 or later**. Install and run Surge Mac first. Surge Quota uses the command-line tool bundled with it. It was tested on macOS 27.3.1 with Surge Mac 6.13.1. Other combinations remain unverified.
+**Surge Quota 1.4.1** requires Apple silicon and macOS 14 or later. Install and open Surge Mac. **Import from Surge, source discovery and provider checks require Surge Mac 6.11.0 or later.** Automatic checks also need successful subscription update times. Basic metering on earlier versions depends on counter and mapping support. Previous testing used macOS 27.3.1 and Surge Mac 6.13.1. Matching subscriptions to update times was verified on Surge Mac 6.13.1. The full automatic adjustment flow still needs live verification.
+
+The app uses the `surge-cli` bundled with Surge Mac even if Terminal cannot find it. No separate CLI, PATH changes or Surge Skill are needed. Surge Quota includes its own Agent CLI. Leave writes off for assistant guidance. With no plans, **Check again** checks only installation and running status. **Import from Surge → Scan Again** reads local groups. If several copies exist, open only the one you want.
 
 > **Upgrading?** [Quit and back up the old app and its data](#upgrade-and-uninstall) before replacing it. Versions up to 1.2.0 cannot open the ledger if any plan uses **Fixed days**.
 
@@ -73,7 +75,7 @@ For example, after a reset on January 31, 2026, a monthly plan set to day 31 res
 ### Get help from an AI assistant
 
 1. Choose **Settings → Plans → Copy setup prompt**. For an existing plan, choose **Copy usage prompt** under **Usage**. Only instructions are copied.
-2. Paste the prompt into an assistant you trust. You can stick to text guidance. The prompt asks the assistant to explain the risks, ask separately and wait for “Check once” before running one read-only query. **The assistant may upload or store the results.** These cover matches for all candidate sources or allowances, usage and status for all saved plans.
+2. Paste the prompt into an assistant you trust. You can stick to text guidance. The prompt asks the assistant to explain the risks, ask separately and wait for “Check once” before running one read-only query. **The assistant may upload or store the results.** These cover matches for all candidate sources or allowances, usage and status for all saved plans. Failed source queries may include a reason code and minimum version.
 3. Review the suggestions yourself. You decide whether to contact a provider and save changes. The prompt cannot restrict the assistant’s permissions. Its behavior depends on the model and tools it uses. You can leave CLI writes off. [Review the privacy risks](PRIVACY.md#english).
 
 ## Everyday use
@@ -88,6 +90,19 @@ For example, after a reset on January 31, 2026, a monthly plan set to day 31 res
 Click **Adjust** in the panel and enter your provider’s latest used or remaining amount for this cycle. The app calculates the other value. Surge must be available when you save so the app can count from this new starting point. Adjustments leave Surge statistics intact.
 
 To check online, choose **Adjust → More options…**. Under **Check with provider**, verify the host and click **Fetch usage**. This contacts just that source. Review the reading, time and difference before deciding whether to click **Apply reading**.
+
+Byte readings take priority. If incomplete, the app may suggest amounts from Simplified Chinese, Traditional Chinese or English text in the same response. Verify the meaning and units before choosing **Fill in**. Existing values, including zero, are preserved. With only a balance, confirm the allowance before reviewing the calculated usage. Some providers label GiB as GB. Switching display units preserves bytes.
+
+### Automatically adjust usage
+
+**Off by default for each plan.** Save the plan and set this cycle’s initial usage. In **Usage**, verify the host and extra request disclosure before enabling. This requires one dedicated HTTPS subscription without manually selected proxies, prefixes or mixed groups. Enabling only records the current update time. The switch saves separately and works offline to turn off, even with a draft. Retry a failed turn-off before restarting.
+
+- If the resource list format is unrecognized, check your Surge version. If no valid update time is available, check that the subscription updated successfully in Surge and no update is in progress. If enabling failed, try turning the switch on again. Enabled plans retry the local check automatically.
+- After a successful scheduled or manual update in Surge, the app may send one extra GET. At most one automatic attempt per source every 24 hours, including failures. The provider sees your public IP and full path with query parameters. The app never triggers a Surge refresh. Sent requests cannot be recalled.
+- Each cycle requires an update **more than one hour after reset**. For a midnight reset, an update at 01:00:00 is skipped even if seen at 02:00. One at 01:00:01 may qualify. Previous-cycle, early and rate-limited events are never queued. Manual checks stay available.
+- The 24-hour interval starts at the last automatic attempt. If Surge updates daily at 08:00 and the app first sends a request at 08:01, the next day’s 08:00 update is skipped even if detected later. The next check may be on day three.
+- Only complete byte headers with a matching allowance, verified ownership and continuous counters qualify. Each increase is limited to 1% of total bytes rounded down. Differences up to the smaller of 10 MB and this limit are normally ignored. Limits of 10 MB or less allow checks only. For 500 GB, an eligible increase of 2 GB or exactly 5 GB applies in full. Another byte above 5 GB requires review.
+- Review decreases, changes in depletion status and large differences in the panel. Click the signed provider difference to inspect it, apply a valid reading or dismiss the event. There are no pop-ups or system notifications for differences. Billing may lag or include other devices. After applying a reading the app adds local usage. Other devices do not sync in real time.
 
 ### Appearance and colors
 
@@ -106,7 +121,7 @@ Choose a plan under **Plan colors** or click its color dot in the plan list. Use
 
 The app adds uploads and downloads at a 1× rate for proxies it can assign to a plan on this Mac. This includes gateway traffic forwarded through the Mac and excludes direct connections. Independent usage on other devices, proxy multipliers and billing rules can cause differences. **Lowering the allowance discards any usage above the new limit. Raising it again cannot restore that usage.**
 
-No account is required. Plan names, prefixes, readings and settings stay in a local, unencrypted JSON file under your macOS account. The app does not save proxy lists or subscription URLs. Routine metering does not contact providers. [Read the privacy guide](PRIVACY.md#english).
+No account is required. Plan names, prefixes, readings and settings stay in a local, unencrypted JSON file under your macOS account. The app does not save proxy lists or subscription URLs. With automatic adjustments off, only explicit subscription reads contact providers. [Read the privacy guide](PRIVACY.md#english).
 
 The built-in CLI needs no separate installation. Choose **Settings → General → Copy executable path**. Programs running under your macOS account can query usage by default. Enabling writes also lets them adjust usage. See the [Agent CLI reference](docs/DEVELOPMENT.md#agent-cli).
 
@@ -114,7 +129,7 @@ The built-in CLI needs no separate installation. Choose **Settings → General �
 
 1. **Back up.** Quit Surge Quota and keep a copy of the old app. In Finder, press ⇧⌘G and enter `~/Library/Application Support/Surge Quota/`. Copy the entire folder to a safe place. All app copies under one macOS account share a ledger.
 2. **Upgrade.** [Verify the download](#install) and replace the app. Leave the data folder in place. Open the new version and check your plans, usage, reset cycles and settings.
-3. **If you need to roll back**, quit and save a separate copy of the latest data first. Versions up to 1.2.0 cannot read a ledger with fixed-day plans. Saving all plans as monthly restores the earlier format. A changed billing period requires recalibration. An older app may drop newer appearance settings when saving. If you need the pre-upgrade backup, restore the old app and its matching data folder while the app is closed. This discards readings recorded since that backup.
+3. **If you need to roll back**, quit and save a separate copy of the latest data first. Versions up to 1.2.0 cannot read a ledger with fixed-day plans. Saving all plans as monthly restores the earlier format. A changed billing period requires recalibration. Version 1.3.0 reads both formats but drops automatic consent when saving. Opt in again after upgrading. Earlier versions may also drop newer appearance settings. If you need the pre-upgrade backup, restore the old app and its matching data folder while the app is closed. This discards readings recorded since that backup.
 
 **Uninstall.** Disable **Open at login**, quit the app and remove it. Local data stays in place unless you [delete it separately](PRIVACY.md#english).
 

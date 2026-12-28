@@ -337,3 +337,39 @@ final class AgentCLITests: XCTestCase {
         }
     }
 }
+
+extension AgentCLITests {
+    func testDiagnosticAllowlist() throws {
+        let failure = AgentResponse.discoveryFailure(SurgeError.old("private"))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: failure.json()) as? [String:Any])
+        XCTAssertEqual(Set(json.keys), ["version", "ok", "error", "reason", "requiredVersion"])
+        XCTAssertEqual(json["requiredVersion"] as? String, "6.11.0")
+        XCTAssertEqual(json["reason"] as? String, "surgeVersionTooOld")
+        XCTAssertFalse(String(decoding: try failure.json(), as: UTF8.self).contains("private"))
+    }
+}
+
+extension AgentCLITests {
+    func testDiscoveryRecoversFromUntrustedFailureToEmptySuccess() async throws {
+        let dir = directory()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cli = dir.appendingPathComponent("fake")
+        func install(_ code: String) throws {
+            try ("#!/bin/sh\n" + code).write(to: cli, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+        }
+        try install("echo 'connection refused https://private.invalid/secret'; exit 2")
+        let client = SurgeClient(executable: cli)
+        let failure = await AgentCLI.discover(client)
+        XCTAssertEqual(failure.reason, "connectionFailed")
+        XCTAssertNil(failure.requiredVersion)
+        XCTAssertNil(failure.sources)
+        XCTAssertFalse(String(decoding: try failure.json(), as: UTF8.self).contains("private"))
+        try install("case \"$*\" in 'profile section get Proxy Group') exit 0 ;; *) echo '{\"map\":{}}' ;; esac")
+        let empty = await AgentCLI.discover(client)
+        XCTAssertTrue(empty.ok)
+        XCTAssertEqual(empty.sources?.count, 0)
+        XCTAssertNil(empty.reason)
+    }
+}

@@ -33,6 +33,7 @@ extension PreferencesModel {
     public func beginQuick(_ plan: Plan) {
         guard !isEditing, quick == nil, !bridge.busy, !bridge.confirming else { return }
         quickError = nil
+        onInteraction()
         quickDraft = QuickDraft(plan: plan, stamp: stamp(plan))
     }
 

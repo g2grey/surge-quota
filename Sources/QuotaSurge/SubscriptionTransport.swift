@@ -1,6 +1,6 @@
 import Foundation
 
-/// Raw subscription data is only valid for the current, user-initiated import.
+/// Raw subscription data is confined to a single authorized fetch.
 struct SubscriptionResponse: Sendable {
     let body: Data
     let userInfo: String?

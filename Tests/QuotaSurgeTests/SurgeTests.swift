@@ -171,7 +171,7 @@ private let traffic = """
 @Test func offlineAndMissingAreDistinct() async throws {
     let f = try Fixture("echo 'do not send to UI' >&2; exit 22")
     defer { try? f.cleanup() }
-    await #expect(throws: SurgeError.offline) { try await SurgeClient(executable: f.executable).speeds() }
+    await #expect(throws: SurgeError.command) { try await SurgeClient(executable: f.executable).speeds() }
     await #expect(throws: SurgeError.unavailable) {
         try await SurgeClient(executable: f.dir.appendingPathComponent("missing")).sample()
     }
@@ -266,4 +266,43 @@ private let traffic = """
     task.cancel()
     await #expect(throws: CancellationError.self) { try await task.value }
     #expect(start.duration(to: .now) < .seconds(2))
+}
+
+@Test func installationChecksAreLocalAndOrdered() throws {
+    let f = try Fixture("exit 99")
+    defer { try? f.cleanup() }
+    let fm = FileManager.default
+    func install(_ name: String, _ version: String, id: String = "com.nssurge.surge-mac") throws -> URL {
+        let app = f.dir.appendingPathComponent(name + ".app")
+        try fm.createDirectory(at: app.appendingPathComponent("Contents/Applications"), withIntermediateDirectories: true)
+        try PropertyListEncoder().encode(["CFBundleIdentifier": id, "CFBundleShortVersionString": version])
+            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+        return app
+    }
+    let other = try install("Other", "6.13.1", id: "other")
+    let old = try install("Old", "6.10.9")
+    let current = try install("Moved", "6.11.0")
+    let unknown = try install("Unknown", "private")
+    func resolve(_ apps: [URL], _ running: [URL] = [], importing: Bool = true) throws -> URL {
+        try CLIProcess.resolve(installed: apps, running: running, importing: importing, requireRunning: true)
+    }
+    #expect(throws: SurgeError.notFound) { try resolve([other]) }
+    #expect(throws: SurgeError.multiple) { try resolve([current, old]) }
+    #expect(throws: SurgeError.multiple) { try resolve([], [old, current]) }
+    #expect(throws: SurgeError.missing) { try resolve([old]) }
+    for app in [old, current, unknown] {
+        let tool = app.appendingPathComponent("Contents/Applications/surge-cli")
+        try Data().write(to: tool)
+        #expect(throws: SurgeError.unavailable) { try resolve([app]) }
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        #expect(try resolve([other, old, current], [app, app], importing: false) == tool)
+    }
+    #expect(throws: SurgeError.old("6.10.9")) { try resolve([old]) }
+    #expect(throws: SurgeError.stopped) { try resolve([current, current]) }
+    let symlink = f.dir.appendingPathComponent("Alias.app")
+    try fm.createSymbolicLink(at: symlink, withDestinationURL: current)
+    #expect(try CLIProcess.resolve(installed: [symlink, current], running: [], importing: true,
+                                   requireRunning: false).lastPathComponent == "surge-cli")
+    #expect(try resolve([], [unknown]).lastPathComponent == "surge-cli")
+    #expect(try resolve([old], [current]).lastPathComponent == "surge-cli")
 }

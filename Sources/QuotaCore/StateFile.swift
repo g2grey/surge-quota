@@ -103,7 +103,7 @@ public final class StateFile: Sendable {
     private let lock: Int32
     deinit { close(lock); close(fd) }
 
-    private func checkFile() throws -> Bool {
+    private func checkFile(_ filename: String) throws -> Bool {
         var info = stat()
         if fstatat(fd, filename, &info, AT_SYMLINK_NOFOLLOW) != 0 {
             if errno == ENOENT { return false }
@@ -115,29 +115,38 @@ public final class StateFile: Sendable {
     }
 
     public func load() throws -> AppState {
-        guard try checkFile() else { return AppState() }
+        guard let state = try read(AppState.self, from: filename) else { return AppState() }
+        try state.validate()
+        return state
+    }
+
+    func read<T: Decodable>(_ type: T.Type, from filename: String) throws -> T? {
+        guard try checkFile(filename) else { return nil }
         let input = openat(fd, filename, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         guard input >= 0 else { throw StorageError.unsafe }
         let stream = FileHandle(fileDescriptor: input, closeOnDealloc: true)
         defer { try? stream.close() }
         var info = stat()
         guard fstat(input, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_uid == geteuid(), info.st_nlink == 1 else { throw StorageError.unsafe }
+              info.st_uid == geteuid(), info.st_nlink == 1,
+              filename == self.filename || info.st_mode & 0o777 == 0o600 else { throw StorageError.unsafe }
         do {
             guard let data = try stream.read(upToCount: maxSize + 1), data.count <= maxSize else {
                 throw StorageError.invalid
             }
-            let state = try JSONDecoder().decode(AppState.self, from: data)
-            try state.validate()
-            return state
+            return try JSONDecoder().decode(type, from: data)
         } catch { throw StorageError.invalid }
     }
 
     public func save(_ state: AppState) throws {
         try state.validate()
+        try write(state, to: filename)
+    }
+
+    func write<T: Encodable>(_ state: T, to filename: String) throws {
         let data = try JSONEncoder().encode(state)
         guard data.count <= maxSize else { throw StorageError.writeFailed }
-        _ = try checkFile()
+        _ = try checkFile(filename)
         let temp = ".out-\(UUID().uuidString)"
         let output = openat(fd, temp, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_EXCL, 0o600)
         guard output >= 0 else { throw StorageError.writeFailed }

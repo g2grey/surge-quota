@@ -44,7 +44,7 @@ public struct Ownership: Sendable {
     }
 }
 
-private struct Baseline: Codable, Sendable {
+private struct Baseline: Codable, Equatable, Sendable {
     let nodeID: String
     let total: Int64
 }
@@ -76,6 +76,11 @@ public struct Account: Codable, Sendable {
     public fileprivate(set) var reason: UncertaintyReason?
     public fileprivate(set) var issueAt: Date?
     public fileprivate(set) var lastCalibratedAt: Date?
+    public fileprivate(set) var grant: AutoGrant?
+    public fileprivate(set) var checkedAt: Date?
+    public fileprivate(set) var adjustedAt: Date?
+    public fileprivate(set) var adjustment: Int64?
+    fileprivate var priorUsageID: String?
     fileprivate var baseline: Readings = [:]
     fileprivate var sent = Set<Notice.Kind>()
 
@@ -93,6 +98,11 @@ public struct Account: Codable, Sendable {
         reason = try fields.decodeIfPresent(UncertaintyReason.self, forKey: .reason)
         baseline = try fields.decode(Readings.self, forKey: .baseline)
         sent = try fields.decode(Set<Notice.Kind>.self, forKey: .sent)
+        grant = try? fields.decode(AutoGrant.self, forKey: .grant)
+        checkedAt = try? fields.decode(Date.self, forKey: .checkedAt)
+        adjustedAt = try? fields.decode(Date.self, forKey: .adjustedAt)
+        adjustment = try? fields.decode(Int64.self, forKey: .adjustment)
+        priorUsageID = try? fields.decode(String.self, forKey: .priorUsageID)
         // These two annotations are optional. Never infer one from the latest sample.
         lastCalibratedAt = try? fields.decode(Date.self, forKey: .lastCalibratedAt)
         issueAt = try? fields.decode(Date.self, forKey: .issueAt)
@@ -121,6 +131,10 @@ public struct Account: Codable, Sendable {
             let next = Cycle(plan: plan, at: date)
             guard next.end > next.start else { throw LedgerError.invalidState }
             self = Account(cycle: next)
+            grant = previous.grant
+            if let grant, previous.calibrated, previous.used > 0 {
+                priorUsageID = grant.usageID(previous.used)
+            }
             // A boundary timer for one plan cannot validate another plan's missed reset.
             // An initial account with no user-supplied reading stays uncalibrated.
             if previous.calibrated || previous.uncertain {
@@ -289,8 +303,11 @@ public struct Ledger: Codable, Sendable {
         }
         var account = draft.accounts[plan.id] ?? Account(cycle: cycle)
         if Cycle(plan: plan, at: account.cycle.start) != account.cycle {
+            let grant = account.grant
             account = Account(cycle: cycle)
+            account.grant = grant
         }
+        if remapped { account.grant = nil; account.priorUsageID = nil }
         guard account.used <= plan.quota || allowTruncation else { throw LedgerError.truncation }
         var feedback: CalibrationFeedback?
         if let used {
@@ -319,6 +336,62 @@ public struct Ledger: Codable, Sendable {
         try draft.validate()
         self = draft
         return (notices, feedback)
+    }
+
+    /// Touch only this account. No other plan loses a reminder, a reset boundary or a delta.
+    mutating func finishAutomatic(_ reading: AutomaticReading, now: Date) throws -> AdjustmentRules.Action {
+        let id = reading.id
+        let sample = reading.sample
+        guard let plan = plans.first(where: { $0.id == id }), var account = accounts[id],
+              account.grant == reading.grant, reading.grant.matches(plan),
+              account.calibrated, !account.uncertain, let last = account.sampledAt,
+              last <= sample.date, reading.update <= reading.checked, reading.checked <= sample.date,
+              sample.date <= now, reading.expiry.map({ $0 > now }) ?? true,
+              AdjustmentRules.eligible(reading.update, cycle: account.cycle, now: now, calibrated: account.lastCalibratedAt),
+              account.cycle == Cycle(plan: plan, at: now),
+              (0...plan.quota).contains(reading.local), (0...plan.quota).contains(reading.provider),
+              (reading.provider...plan.quota).contains(reading.advanced) else { throw LedgerError.staleEdit }
+        // The response may be the first observation of a direction at zero.
+        // Do not skip that baseline, or rewind over an intervening regular sample.
+        if last < reading.checked {
+            let anchor = try reading.anchor.readings(for: plans)
+            _ = try account.advance(anchor.byPlan[id] ?? [:], plan: plan, date: reading.checked,
+                                    boundary: nil, conflict: anchor.conflicts.contains(id),
+                                    unknown: reading.anchor.unknown > 0, reminders: Reminders())
+            guard !account.uncertain, account.used == reading.local else { throw LedgerError.staleEdit }
+        }
+        let owners = Ownership(plans: plans, nodes: sample.nodes)
+        let members = Ownership(plans: [plan], nodes: sample.nodes).owners.keys
+        guard !members.isEmpty, members.allSatisfy({ owners.owners[$0] == id }) else { throw LedgerError.staleEdit }
+        let data = try sample.readings(for: plans)
+        let current = data.byPlan[id] ?? [:]
+        _ = try account.advance(current, plan: plan, date: sample.date, boundary: nil,
+                                conflict: data.conflicts.contains(id), unknown: sample.unknown > 0, reminders: Reminders())
+        guard !account.uncertain, account.sampledAt == sample.date, account.used >= reading.local,
+              account.baseline == current else { throw LedgerError.staleEdit }
+        let stale = account.priorUsageID == reading.grant.usageID(reading.provider)
+        var action = AdjustmentRules(quota: plan.quota).compare(reading.local, reading.provider, suspicious: stale)
+        account.checkedAt = reading.checked
+        if case .increase(let delta) = action {
+            if reading.advanced == plan.quota || account.used == plan.quota {
+                action = .review
+            } else {
+                guard reading.advanced - account.used == delta else { throw LedgerError.staleEdit }
+                account.used = reading.advanced
+                account.lastCalibratedAt = sample.date
+                account.adjustedAt = sample.date
+                account.adjustment = delta
+            }
+        }
+        if case .increase = action { accounts[id] = account }
+        else { accounts[id]?.checkedAt = reading.checked }
+        return action
+    }
+
+    mutating func authorize(_ id: UUID, grant: AutoGrant?) throws {
+        guard accounts[id] != nil else { throw LedgerError.staleEdit }
+        accounts[id]?.grant = grant
+        accounts[id]?.priorUsageID = nil
     }
 
     public mutating func remove(_ id: UUID) {

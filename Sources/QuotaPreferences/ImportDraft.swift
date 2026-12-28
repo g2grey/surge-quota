@@ -11,6 +11,29 @@ struct ImportDraft: Identifiable {
     var selected: Bool
     var failed = false
     var fetched = false
+    var suggestion: TextUsage?
+    private var fetchedAt = Date()
+
+    // Keep the original amount visible while the user verifies the allowance and unit.
+    var showsTextSuggestion: Bool {
+        guard let suggestion else { return false }
+        let hasUsage = suggestion.used != nil || suggestion.remaining != nil
+            || (suggestion.upload != nil && suggestion.download != nil)
+        return (draft.limit.isEmpty && suggestion.total != nil)
+            || (draft.reading.isEmpty && hasUsage)
+    }
+
+    mutating func fillText() {
+        guard let suggestion else { return }
+        let factor = draft.plan.unit.bytes
+        if draft.limit.isEmpty, let total = suggestion.total {
+            draft.limit = Amount.text(total.bytes, factor: factor)
+            if suggestion.remaining != nil { return }
+        }
+        if draft.reading.isEmpty, let used = suggestion.usage(quota: draft.value.quota) {
+            draft.setReading(Amount.text(used, factor: factor), at: fetchedAt)
+        }
+    }
     var needsNodeReview: Bool { !draft.plan.nodeIDs.isEmpty }
 
     struct Fields: Equatable {
@@ -28,12 +51,14 @@ struct ImportDraft: Identifiable {
         // Only a verified subscription group can be preselected.
         selected = source.matched > 0 && source.plan.nodeIDs.isEmpty
         draft = PlanDraft(source.plan)
-        if source.failed || source.used != nil || source.plan.quota > 0 { apply(source, at: date) }
+        if source.suggestion != nil || source.failed || source.used != nil || source.plan.quota > 0 { apply(source, at: date) }
     }
 
     /// Preserve corrections, including a manually entered zero. Never apply by array position.
     mutating func apply(_ source: ImportCandidate, at date: Date = Date()) {
         guard source.id == id else { return }
+        suggestion = source.failed ? nil : source.suggestion
+        fetchedAt = date
         failed = source.failed
         guard !failed else { return }
         fetched = true
@@ -96,6 +121,10 @@ struct ImportDraft: Identifiable {
             return tr("订阅来源已变更，请返回并重新扫描。", "The subscription source changed. Go back and scan again.")
         case .conflict:
             return tr("节点归属有冲突，请核对已选和已有套餐。", "Overlapping proxies. Review selected and existing plans.")
+        case .allowance:
+            return tr("总额度不一致，请核对 GB 和 GiB。", "Allowances differ. Check GB and GiB.")
+        case .incomplete:
+            return tr("用量不完整，可手动填写。", "Incomplete usage. You can enter it manually.")
         case .unavailable:
             return tr("无法读取订阅，请检查链接、网络或服务商的访问限制。",
                       "Cannot read subscription. Check the link, network or provider restrictions.")

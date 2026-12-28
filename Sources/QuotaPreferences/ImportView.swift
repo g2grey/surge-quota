@@ -99,11 +99,12 @@ struct ImportView: View {
             if busy {
                 Text(tr("正在扫描当前 Surge 配置…", "Scanning the active Surge profile…"))
             } else {
-                Image(systemName: "doc.text.magnifyingglass").font(.title)
-                Text(tr("未找到可独立导入的订阅", "No separate subscriptions found")).font(.headline)
-                Text(tr("请检查 Surge 是否运行，或返回手动添加。",
-                        "Check that Surge is running or go back and add a plan manually."))
-                    .foregroundStyle(.secondary)
+                if let error {
+                    Text(error).foregroundStyle(.red)
+                } else {
+                    Text(tr("未找到可独立导入的订阅。可返回手动添加。",
+                            "No separate subscriptions found. Go back to add a plan manually."))
+                }
                 Button(tr("重新扫描", "Scan Again"), action: scan)
             }
         }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -137,6 +138,8 @@ struct ImportView: View {
                     }
                 }.padding(.vertical, 2)
             }
+            Text(UsageHelp.units + " " + UsageHelp.scope)
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Text(tr("已用量可留空，稍后校准。逐个设置自然月或固定天数，默认在本机时区 00:00 重置。",
                     "Leave usage blank to calibrate later. Choose monthly or fixed days per plan. The default reset time is local midnight."))
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -180,8 +183,9 @@ struct ImportView: View {
                     Text(tr("读取失败，可重试或手动填写", "Read failed. Retry or enter manually.")).foregroundStyle(.orange)
                 } else if row.exhausted {
                     Text(tr("已耗尽，按总额度封顶", "Allowance exhausted · usage capped")).foregroundStyle(.red)
-                } else if (row.fetched || method == .link) && (row.draft.limit.isEmpty || row.draft.reading.isEmpty) {
-                    Text(tr("没有完整读数，可手动补充", "Incomplete reading. Fill in missing values manually."))
+                } else if !row.showsTextSuggestion && (row.fetched || method == .link)
+                            && (row.draft.limit.isEmpty || row.draft.reading.isEmpty) {
+                    Text(tr("读数不全或有歧义，请核对后手填。", "Incomplete or ambiguous reading. Verify and enter manually."))
                         .foregroundStyle(.secondary)
                 } else if !row.canFetch && method == .local {
                     Text(tr("此来源不支持在线读取，请手动填写", "Enter amounts manually for this source."))
@@ -189,6 +193,10 @@ struct ImportView: View {
                 }
             }
             .font(.caption).padding(.leading, 23)
+            if let suggestion = row.suggestion, blocked == nil, row.showsTextSuggestion {
+                TextSuggestion(suggestion: suggestion, quota: row.draft.value.quota, unit: row.draft.plan.unit,
+                               canSetLimit: row.draft.limit.isEmpty) { binding.wrappedValue.fillText() }
+            }
             if row.needsNodeReview && blocked == nil {
                 Divider()
                 Label {
@@ -246,7 +254,7 @@ struct ImportView: View {
 
     private var footer: some View {
         HStack(spacing: 12) {
-            if let error {
+            if let error, !rows.isEmpty || pendingLink {
                 Text(error).foregroundStyle(.red).font(.callout).fixedSize(horizontal: false, vertical: true)
             } else if !selected.isEmpty && !busy {
                 if selected.contains(where: { $0.draft.limit.isEmpty }) {
@@ -293,7 +301,7 @@ struct ImportView: View {
             } catch {
                 guard !Task.isCancelled else { return }
                 // Never present network diagnostics that could contain the URL.
-                self.error = ImportDraft.message(for: error)
+                self.error = model.diagnostic(error) ?? ImportDraft.message(for: error)
             }
         }
     }
@@ -374,5 +382,39 @@ private struct ImportAmountField: View {
         .monospacedDigit()
         .multilineTextAlignment(.trailing)
         .help(exact.isEmpty ? title : exact + " " + unit.rawValue)
+    }
+}
+
+struct TextSuggestion: View {
+    let suggestion: TextUsage
+    let quota: Int64
+    let unit: VolumeUnit
+    var canSetLimit = false
+    let fill: () -> Void
+
+    var body: some View {
+        let used = suggestion.usage(quota: quota)
+        HStack {
+            VStack(alignment: .leading) {
+                Text(tr("来自订阅文字，请核对含义和单位。", "From subscription text. Check the meaning and units."))
+                if let total = suggestion.total { Text(tr("总额约 ", "Allowance ≈ ") + total.label) }
+                if let value = suggestion.used { Text(tr("已用约 ", "Used ≈ ") + value.label) }
+                if let up = suggestion.upload, let down = suggestion.download {
+                    Text(tr("上传 ", "Uploaded ") + up.label + tr("，下载 ", ", downloaded ") + down.label)
+                }
+                if let left = suggestion.remaining {
+                    Text(tr("剩余约 ", "Remaining ≈ ") + left.label)
+                    if let used {
+                        Text(tr("已用 = 总额 − 剩余 ≈ ", "Used = allowance − remaining ≈ ") + Amount.display(used, in: unit))
+                    }
+                }
+                if used == nil {
+                    Text(tr("请先核对总额度与单位。", "Verify the allowance and unit first."))
+                }
+            }.fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            Button(tr("填入", "Fill in"), action: fill)
+                .disabled(used == nil && !(canSetLimit && suggestion.total != nil))
+        }.font(.callout)
     }
 }
