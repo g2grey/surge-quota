@@ -69,7 +69,7 @@ final class InteractionTests: XCTestCase {
         let plan = Plan()
         owner.beginQuick(plan)
         owner.preferences.quickDraft?.reading = "12.50"
-        owner.showSettings(editID: plan.id)
+        owner.showSettings(.provider(plan.id))
         XCTAssertNotNil(owner.pending)
         XCTAssertFalse(owner.shouldClosePanel(for: escape))
         XCTAssertNil(owner.pending)

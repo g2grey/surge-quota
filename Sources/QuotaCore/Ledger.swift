@@ -1,7 +1,7 @@
 import Foundation
 
 public enum LedgerError: Error, Equatable {
-    case invalidPlan, invalidUsage, sampleRequired, invalidSample, invalidState, staleEdit, truncation
+    case invalidPlan, invalidUsage, sampleRequired, invalidSample, invalidState, staleEdit, truncation(used: Int64)
 }
 
 /// In-memory only. The same resolution is used for preview, rate filtering and accounting.
@@ -308,7 +308,7 @@ public struct Ledger: Codable, Sendable {
             account.grant = grant
         }
         if remapped { account.grant = nil; account.priorUsageID = nil }
-        guard account.used <= plan.quota || allowTruncation else { throw LedgerError.truncation }
+        guard account.used <= plan.quota || allowTruncation else { throw LedgerError.truncation(used: account.used) }
         var feedback: CalibrationFeedback?
         if let used {
             // Compare against the old rules settled at this very sample. A

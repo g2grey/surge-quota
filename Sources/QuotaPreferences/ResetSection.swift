@@ -38,11 +38,10 @@ struct ResetSection: View {
                         Text(tr("\(day) 日", "Day \(day)")).tag(day)
                     }
                 }
-                .help(tr("短月按月末重置，下个月恢复原定日期。",
-                         "Short months reset on the last day. The configured day resumes next month."))
+                .help(tr("当月没有这一天时按月末重置，下月仍按原定日期计算。",
+                         "If the chosen day is missing, usage resets on the last day. The original setting carries over."))
                 if monthlyDay > 28 {
-                    note(tr("短月在月末重置，下月恢复原定日期。",
-                            "Short months reset on the last day. The original day resumes next month."))
+                    note(tr("短月按月末重置。", "Short months reset on the last day."))
                 }
             }
             LabeledContent(tr("重置时刻", "Reset time")) {
@@ -92,7 +91,7 @@ struct ResetSection: View {
 
     @ViewBuilder
     private func fixedFields(_ rule: FixedReset) -> some View {
-        LabeledContent(tr("间隔天数", "Days between resets")) {
+        LabeledContent(tr("间隔天数", "Interval (days)")) {
             ForEach([30, 31], id: \.self) { count in
                 Button(tr("\(count) 天", "\(count) days")) { plan.fixedReset?.days = count }
                     .disabled(count == rule.days)
@@ -121,15 +120,12 @@ struct ResetSection: View {
                 .labelsHidden()
                 .environment(\.calendar, calendar)
                 .environment(\.timeZone, calendar.timeZone)
-                .help(tr("选择上次或下次重置的日期，不要使用订阅到期日。",
-                         "Choose a previous or upcoming reset date, not the subscription expiry date."))
+                .help(tr("按套餐时区的日历天数推算。订阅到期日不能代替重置日。",
+                         "Days follow the plan’s time zone. Expiry does not determine the reset date."))
         }
         if rule.year == 0 {
-            note(tr("选择上次或下次重置的日期。若今天重置，请点「使用今天」。",
-                    "Choose a previous or upcoming reset. If it resets today, click Use today."))
-        } else {
-            note(tr("按套餐时区的日历天数推算。到期日不代表重置日。",
-                    "Days follow the plan’s time zone. Expiry does not determine the reset date."))
+            note(tr("请选择上次或下次重置日，勿用到期日。今天重置请点「使用今天」。",
+                    "Choose the last or next reset date. Avoid the expiry date. For today’s reset, click Use today."))
         }
     }
 

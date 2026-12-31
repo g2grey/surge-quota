@@ -1,5 +1,6 @@
 import XCTest
 import ServiceManagement
+import UserNotifications
 import QuotaCore
 @testable import SurgeQuota
 
@@ -37,11 +38,28 @@ final class IntegrationTests: XCTestCase {
             XCTFail("lost persistence failure")
         } catch StorageError.writeFailed {}
         XCTAssertEqual(registrations, [true, false])
-        XCTAssertNotEqual(SystemOptions.loginDescription(.requiresApproval), SystemOptions.loginDescription(.enabled))
+        XCTAssertNotEqual(SystemOptions.loginDescription(.requiresApproval, requested: true),
+                          SystemOptions.loginDescription(.enabled, requested: true))
         desired.reminders.enabled = false
         try await system.apply(desired, from: prior) {}
         try await system.apply(Options(), from: desired) {}
         XCTAssertEqual(registrations, [true, false, true, false])
+    }
+
+    func testSystemMessagesPreservePermissionAndLoginProblems() async {
+        XCTAssertTrue(SystemOptions.loginDescription(.enabled, requested: true).isEmpty)
+        XCTAssertTrue(SystemOptions.loginDescription(.notRegistered, requested: false).isEmpty)
+        XCTAssertFalse(SystemOptions.loginDescription(.enabled, requested: false).isEmpty)
+        XCTAssertFalse(SystemOptions.loginDescription(.notRegistered, requested: true).isEmpty)
+        XCTAssertFalse(SystemOptions.loginDescription(.notFound, requested: true).isEmpty)
+        for requested in [false, true] {
+            XCTAssertTrue(SystemOptions.notificationDescription(.authorized, requested: requested).isEmpty)
+            XCTAssertTrue(SystemOptions.notificationDescription(.provisional, requested: requested).isEmpty)
+            XCTAssertFalse(SystemOptions.notificationDescription(.denied, requested: requested).isEmpty)
+            let prompt = SystemOptions.notificationDescription(.notDetermined, requested: requested)
+            XCTAssertFalse(prompt.isEmpty)
+            XCTAssertEqual(prompt.contains(tr("关闭再开启", "off and back on")), requested)
+        }
     }
 
     func testOnlyMissingOrConflictingPlansNeedAnAlert() async throws {

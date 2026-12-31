@@ -6,6 +6,7 @@ import QuotaCore
 struct MenuAccess {
     enum Quit { case blocked, confirm, ready }
     var editor = false, dirty = false, busy = false, confirming = false
+    var preview = false, paused = false
     var quick = false, quickDirty = false, quickSaving = false
     var saving = false, closing = false, suspended = false
     var sampling = false, empty = false
@@ -17,7 +18,7 @@ struct MenuAccess {
     var styleAllowed: Bool { canNavigate && !quick && !keepEditor && !saving }
     var quit: Quit {
         if closing || saving || busy || confirming || quickSaving { return .blocked }
-        return dirty || quickDirty ? .confirm : .ready
+        return dirty || preview || paused || quickDirty ? .confirm : .ready
     }
 }
 
@@ -76,4 +77,18 @@ enum MeterPresentation {
         format.timeZone = TimeZone(identifier: meter.plan.timeZone) ?? .current
         return meter.end.formatted(format) + " · " + meter.plan.timeZone
     }
+}
+
+
+/// A closing window may be reused before the next main-loop turn.
+struct SettingsLifecycle {
+    private var closing: UUID?
+
+    mutating func open() { closing = nil }
+    mutating func close() -> UUID {
+        let ticket = UUID()
+        closing = ticket
+        return ticket
+    }
+    func shouldHide(_ ticket: UUID) -> Bool { closing == ticket }
 }

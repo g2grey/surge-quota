@@ -1,7 +1,7 @@
 import XCTest
 import AppKit
 import SwiftUI
-import QuotaPreferences
+@testable import QuotaPreferences
 import QuotaCore
 @testable import QuotaSurge
 @testable import SurgeQuota
@@ -198,6 +198,22 @@ extension OwnerTests {
         let data = try file.load()
         XCTAssertEqual(data.ledger.accounts[p.id]?.used, 450)
         XCTAssertEqual(data.ledger.accounts[p.id]?.uncertain, false)
+        // A newer sample can cross the proposed limit after the editor opens.
+        let stamp = model.stamp(p)
+        var reduced = p
+        reduced.quota = 460
+        try counter(1200)
+        do {
+            try await model.onSave(reduced, 400, stamp, false)
+            XCTFail("Expected an unconfirmed reduction to fail")
+        } catch let conflict as AllowanceConflict {
+            XCTAssertEqual(conflict.used, 480)
+        }
+        XCTAssertEqual(try file.load().ledger.plans.first?.quota, 1000)
+        try await model.onSave(reduced, 400, stamp, true)
+        let adjusted = try file.load()
+        XCTAssertEqual(adjusted.ledger.accounts[p.id]?.used, 400)
+        XCTAssertEqual(adjusted.ledger.plans.first?.quota, 460)
         let json = try String(contentsOf: dir.appendingPathComponent("state.json"), encoding: .utf8)
         for value in ["ephemeral", "test.invalid", "Left", "alpha", "Coast"] { XCTAssertFalse(json.contains(value)) }
     }
@@ -287,21 +303,19 @@ extension OwnerTests {
         let token = try XCTUnwrap(live.plans?.first?.token)
         let request = AgentRequest.calibrate(.init(id: p.id, token: token, bytes: 42, remaining: false, confirmZero: false))
 
-        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 720, height: 600),
-                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.delegate = controller
-        window.isReleasedWhenClosed = false
+        let window = controller.prepareSettingsWindow(.provider(p.id))
         window.alphaValue = 0
         window.ignoresMouseEvents = true
-        var old: NSViewController? = NSHostingController(rootView: PreferencesView(model: model, editID: p.id))
-        window.contentViewController = old
+        var old = window.contentViewController
+        XCTAssertNotNil(old)
         window.orderFront(nil)
         XCTAssertTrue(model.isEditing)
         window.close()
         XCTAssertNil(window.contentViewController)
         XCTAssertFalse(model.isEditing)
 
-        window.contentViewController = NSHostingController(rootView: PreferencesView(model: model, editID: p.id))
+        XCTAssertTrue(controller.prepareSettingsWindow(.provider(p.id)) === window)
+        XCTAssertFalse(window.contentViewController === old)
         // Ordering the transparent window in again starts a new AppKit close cycle.
         window.orderFront(nil)
         old = nil
@@ -312,6 +326,12 @@ extension OwnerTests {
         XCTAssertEqual(window.alphaValue, 0)
         XCTAssertTrue(model.isEditing)
         XCTAssertNotNil(model.cancelProvider)
+        let active = try XCTUnwrap(model.editor)
+        let content = window.contentViewController
+        XCTAssertTrue(controller.prepareSettingsWindow(.more(UUID())) === window)
+        XCTAssertTrue(active === model.editor)
+        XCTAssertTrue(content === window.contentViewController)
+        XCTAssertNotNil(model.bridge.hint)
         model.beginQuick(p)
         XCTAssertNil(model.quick)
         let busy = await controller.handle(request)

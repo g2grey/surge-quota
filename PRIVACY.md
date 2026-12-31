@@ -24,9 +24,9 @@ Surge Quota 在你的 Mac 上估算套餐用量。无需账号，没有项目后
 
 ## 可选的自动校准
 
-新装、从旧版升级和新增套餐时均默认关闭。每个已保存套餐单独确认当前主机和额外请求。开启只在本机建立基准。有授权时，应用随成功采样检查本机资源更新时间。只有新的手动或定时更新在本期开始超过一小时后成功，且晚于最近校准，才可能重新检查策略组并向获准的完整地址额外发送一次上述 HTTPS GET。链接变化（即使主机相同）、归属不明或无法验证更新时间时不访问新来源。应用不触发 Surge 更新，不轮询服务商。
+新装和新增套餐默认关闭，升级保留已有的有效授权。点套餐名称进入「自动校准」仅查看本机状态。选择「开启自动校准…」后，在本机核实单一来源，再单独确认当前主机和额外请求。开启只在本机建立基准。有授权时，应用随成功采样检查本机资源更新时间。只有新的手动或定时更新在本期开始超过一小时后成功，且晚于最近校准，才可能重新检查策略组并向获准的完整地址额外发送一次上述 HTTPS GET。链接变化（即使主机相同）、归属不明或无法验证更新时间时不访问新来源。应用不触发 Surge 更新，不轮询服务商。
 
-每个来源任意 24 小时最多一次自动尝试，失败也计入。以最近一次尝试为起点，期间发生的更新即使稍后才发现也不会补发。手动读取不受此限制。关闭立即阻止新请求和写入并取消在途任务，已发送的请求无法收回。若保存关闭失败，本次运行仍暂停，重启前请重试。此授权独立于版本检查和命令行写入。
+每个来源任意 24 小时最多一次自动尝试，失败也计入。以最近一次尝试为起点，期间发生的更新即使稍后才发现也不会补发。手动读取不受此限制。关闭立即阻止新请求和写入并取消在途任务，已发送的请求无法收回。编辑中也可以单独关闭，放弃编辑不会恢复授权。若保存关闭失败，本次运行仍暂停，重启前请重试。此授权独立于版本检查和命令行写入。
 
 - 账本保存不透明的资源及绑定标识、随机授权标记、本期最近核对和自动调整时间、调整量，以及用于识别上期重复读数的不透明摘要。摘要随下次重置替换，撤销授权后清除。待核对读数只在内存中保留。
 - 同目录的 `auto-calibration.json` 仅当前用户可读写（0600），保存不透明标识、已见成功时间和最近尝试时间。它不能单独恢复授权。来源仍有授权时保留最近一次尝试时间，用于判断迟发现的更新。关闭、删除或改绑后移除对应基准。来源不再使用时，已满 24 小时的尝试记录在本次或后续授权变更时清理。缺失或损坏时暂停自动请求。若需清除记录，请先关闭所有套餐的自动校准，退出后删除此文件。删除整个数据目录也会删除账本。
@@ -41,7 +41,7 @@ Surge Quota 在你的 Mac 上估算套餐用量。无需账号，没有项目后
 
 ## 使用 Agent 辅助配置
 
-「复制配置提示词」和「复制核对提示词」只将操作指引写入剪贴板，不含你的配置或用量。复制不会查询数据、连接 AI 服务或授予权限。你可以只接受文字指导。
+可从「套餐 → 其他方式」或校准弹窗打开 AI 助手指引。关闭说明不会修改剪贴板。「复制配置提示词」和「复制核对提示词」只将操作指引写入剪贴板，不含你的配置或用量。复制不会查询数据、连接 AI 服务或授予权限。你可以只接受文字指导。
 
 应用安装在默认位置时，提示词还会列出一条可选的本机只读命令。提示词要求助手先说明数据范围和云端处理风险，单独询问并等你明确回复「查一次本机摘要」后才执行一次。拒绝或查询失败时应继续提供界面指导。
 
@@ -82,7 +82,7 @@ For manual reads, **Fetch Allowance & Usage**, **Read Subscription** and **Fetch
 
 If byte fields are incomplete, the app may extract Simplified Chinese, Traditional Chinese or English amounts from proxy names or comments in that same response. This happens locally in memory. Verify units and meaning before choosing **Fill in**. Text never authorizes an automatic adjustment.
 
-**Automatically adjust usage** is off by default for new installs, upgrades from older versions and new plans. Confirm the host and extra request separately for each saved plan. Enabling only establishes a local baseline. For enabled plans, successful samples can check local resource times. A new scheduled or manual Surge update must succeed more than one hour after reset and after the last calibration. Once reverified against local groups, the exact authorized URL may receive one additional HTTPS GET as described above. A changed URL, even on the same host, requires fresh consent. Unverified ownership or update times block requests. The app never refreshes Surge subscriptions.
+**Automatically adjust usage** is off for new installs and new plans. Upgrades keep existing valid permissions. Opening **Automatic Adjustments** in plan details only shows local status. Choose **Enable Automatic Adjustments…** to verify the source locally, then review the host and extra request. Turning it off while editing is independent of the draft. Discarding edits cannot reinstate permission. Enabling only establishes a local baseline. For enabled plans, successful samples can check local resource times. A new scheduled or manual Surge update must succeed more than one hour after reset and after the last calibration. Once reverified against local groups, the exact authorized URL may receive one additional HTTPS GET as described above. A changed URL, even on the same host, requires fresh consent. Unverified ownership or update times block requests. The app never refreshes Surge subscriptions.
 
 Each source allows one automatic attempt per rolling 24 hours, failures included. Updates during that interval are skipped even if discovered later. Manual reads are independent. Turning off blocks further automatic requests and writes and cancels outstanding work. Sent requests cannot be recalled. If saving fails, checks stay paused for this session. Retry before restarting. Update checks and CLI writes have separate switches.
 
@@ -94,7 +94,7 @@ The app sends a GET only to `https://api.github.com/repos/g2grey/surge-quota/rel
 
 The ledger stores the opt-in. Alongside it, `update-check.json` holds only the last attempt, rate limit deadline and skipped and available versions. Turning checks off clears the available version while keeping the skip and timing records. Quit and remove this file to clear those records. Subscription requests remain under your separate control.
 
-**Copy setup prompt** and **Copy usage prompt** put instructions on the clipboard without your settings or usage. Copying runs no queries, contacts no AI service and grants no permissions. You can use text guidance alone.
+Open the AI guide from **Plans → More** or the adjustment dialog. Closing it leaves the clipboard unchanged. **Copy setup prompt** and **Copy usage prompt** put instructions on the clipboard without your settings or usage. Copying runs no queries, contacts no AI service and grants no permissions. You can use text guidance alone.
 
 At the default installation path, each prompt includes one optional read-only command. It instructs the assistant to explain the scope and cloud processing risk, ask separately and wait for your exact reply “Check once” before running it once. If you decline or the query fails, the assistant should continue with interface guidance.
 

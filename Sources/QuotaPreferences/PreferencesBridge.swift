@@ -5,6 +5,12 @@ import QuotaCore
 /// Nothing here is copied into the ledger or exposed on the CLI.
 @MainActor
 public final class PreferencesBridge: ObservableObject {
+    @Published public var preview = false
+    public enum SampleStatus { case waiting, current, stale }
+    @Published public var sampleStatus: SampleStatus = .waiting
+    @Published public var notices: [UUID: String] = [:]
+    @Published public var checkMatching = Set<UUID>()
+    @Published public var closeRequest = 0
     @Published public var dirty = false
     @Published public var busy = false
     @Published public var confirming = false

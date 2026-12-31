@@ -32,6 +32,7 @@ final class ProviderSession: ObservableObject {
     @Published private(set) var message: String?
     @Published private(set) var task: Task<Void, Never>?
     private(set) var previous: Int64?
+    private weak var owner: EditorSession?
 
     func resolve(_ model: PreferencesModel, id: UUID, stamp: EditStamp) {
         guard host == nil, task == nil else { return }
@@ -66,13 +67,16 @@ final class ProviderSession: ObservableObject {
 
     private func run(_ model: PreferencesModel, submitting: Bool = false,
                      operation: @escaping @MainActor () async throws -> Void) {
-        let session = submitting ? model.editor : nil
-        if let session { model.report(session, busy: true) }
+        let session = model.editor
+        owner = session
+        if submitting, let session { model.report(session, busy: true) }
         suggestion = nil
         message = nil
         task = Task {
             defer {
-                if let session { model.report(session, busy: false) }
+                if let session, !Task.isCancelled {
+                    model.report(session, busy: submitting ? false : nil, preview: preview != nil)
+                }
             }
             do {
                 try Task.checkCancellation()
@@ -98,6 +102,8 @@ final class ProviderSession: ObservableObject {
         host = nil
         preview = nil
         previous = nil
+        if let owner { model.report(owner, preview: false) }
+        owner = nil
         suggestion = nil
         message = nil
         return pending

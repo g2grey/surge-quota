@@ -41,6 +41,18 @@ struct NodePicker: View {
             : draft.plan.groupIDs.subtracting(model.nodes.flatMap { $0.groups.keys })
     }
 
+    private var waitingForSample: Bool {
+        !model.plans.isEmpty && model.bridge.sampleStatus == .waiting
+    }
+
+    var emptyMessage: String {
+        if !model.nodes.isEmpty { return tr("没有匹配项", "No results") }
+        if waitingForSample {
+            return tr("首次采样成功后，这里会显示可选项。", "Choices appear after the first successful sample.")
+        }
+        return tr("请检查 Surge 连接后重试。", "Check the Surge connection and retry.")
+    }
+
     private func choice(_ id: String) -> Binding<Bool> {
         let ids = showNodes ? $draft.plan.nodeIDs : $draft.plan.groupIDs
         return Binding(get: { ids.wrappedValue.contains(id) }, set: { checked in
@@ -54,6 +66,21 @@ struct NodePicker: View {
         let preview = MatchPreview(plan: draft.value, others: model.plans, nodes: model.nodes)
         let rows = items
         VStack(spacing: 10) {
+            HStack(spacing: 12) {
+                if model.nodes.isEmpty {
+                    Text(waitingForSample
+                         ? tr("等待采样", "Awaiting sample") : tr("暂无可识别的节点", "No proxies available"))
+                } else {
+                    Text(tr("命中 \(preview.matched.count)", "Matched \(preview.matched.count)")).fontWeight(.medium)
+                    Text(tr("已去重 \(preview.duplicates.count)", "Deduplicated \(preview.duplicates.count)"))
+                    Text(tr("冲突 \(preview.conflicts.count)", "Conflicts \(preview.conflicts.count)"))
+                        .foregroundStyle(preview.conflicts.isEmpty ? Color.secondary : Color.orange)
+                    Text(tr("未归属 \(preview.unmatched.count)", "Unassigned \(preview.unmatched.count)"))
+                }
+                InlineHelp(.matching)
+                Spacer()
+            }
+            .monospacedDigit()
             HStack {
                 Text(tr("名称前缀", "Name prefixes"))
                 TextField(tr("可选，多个前缀用逗号分隔", "Optional, separate with commas"), text: $draft.prefixes)
@@ -92,10 +119,7 @@ struct NodePicker: View {
             .listStyle(.bordered)
             .overlay {
                 if rows.isEmpty {
-                    Text(model.nodes.isEmpty ? tr("暂无可识别的节点。请检查连接后重试。",
-                                                  "No proxies available. Check your connection and retry.")
-                                             : tr("没有匹配项", "No results"))
-                    .foregroundStyle(.secondary)
+                    Text(emptyMessage).foregroundStyle(.secondary)
                 }
             }
             if !missing.isEmpty && !model.nodes.isEmpty {
@@ -110,19 +134,11 @@ struct NodePicker: View {
                     .help(tr("移除当前列表中找不到的归属规则，保存后生效。", "Drop unavailable assignments when you save this plan."))
                 }
             }
-            HStack(spacing: 20) {
-                Text(tr("命中 \(preview.matched.count)", "Matched \(preview.matched.count)")).fontWeight(.medium)
-                Text(tr("已去重 \(preview.duplicates.count)", "Deduplicated \(preview.duplicates.count)"))
-                Text(tr("冲突 \(preview.conflicts.count)", "Conflicts \(preview.conflicts.count)"))
-                    .foregroundStyle(preview.conflicts.isEmpty ? Color.secondary : Color.orange)
-                Text(tr("未归属 \(preview.unmatched.count)", "Unassigned \(preview.unmatched.count)"))
-                Spacer()
+            if !model.nodes.isEmpty && preview.matched.isEmpty {
+                Text(tr("未匹配节点，暂不累计新流量。可先保存。", "No matching proxies. You can save now. Usage starts when a proxy matches."))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .font(.callout).foregroundStyle(.secondary)
             }
-            .monospacedDigit()
-            Text(tr("组和前缀合并匹配。手动指定的节点优先，跨套餐冲突的节点暂不计量。",
-                    "Groups and prefixes combine. Manual selections take priority. Conflicting proxies are excluded."))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .font(.callout).foregroundStyle(.secondary)
             ConnectionBar(model: model, busy: false, choosingNodes: true).padding(.horizontal, -20)
         }
         .padding(.horizontal, 20).padding(.top, 14)
@@ -131,7 +147,7 @@ struct NodePicker: View {
     @ViewBuilder
     private func notes(_ item: Item, preview: MatchPreview) -> some View {
         if !showNodes {
-            Text(tr("\(item.count) 个节点", "\(item.count) proxies")).foregroundStyle(.secondary)
+            Text(proxyCountText(item.count)).foregroundStyle(.secondary)
         } else if preview.conflicts.contains(item.id) {
             Label(tr("归属冲突", "Conflict"), systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
         } else if preview.reassigned.contains(item.id) {

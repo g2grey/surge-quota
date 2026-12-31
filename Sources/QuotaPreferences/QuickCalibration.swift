@@ -89,6 +89,7 @@ public struct QuickCalibration: View {
                         Text(tr("已用", "Used")).tag(false)
                         Text(tr("剩余", "Remaining")).tag(true)
                     }.labelsHidden().pickerStyle(.segmented).fixedSize()
+                    .help(tr("填写一项，另一项自动换算。", "Enter one value to calculate the other."))
                     TextField(tr("最新读数", "Reading"), text: Binding(
                         get: { model.quickDraft?.reading ?? "" },
                         set: { model.quickDraft?.reading = $0; model.quickError = nil }
@@ -96,6 +97,8 @@ public struct QuickCalibration: View {
                     .textFieldStyle(.roundedBorder)
                     .multilineTextAlignment(.trailing)
                     .focused($focused)
+                    .help(draft.remaining ? tr("剩余量为 0 表示额度已耗尽。", "Zero remaining means the allowance is depleted.")
+                                           : tr("已用量为 0 表示本期尚未使用。", "Zero used means no usage this cycle."))
                     Text(draft.plan.unit.rawValue)
                 }
                 if draft.saving {
@@ -119,6 +122,7 @@ public struct QuickCalibration: View {
                     HStack {
                         // The window owner handles unsaved input for all settings entry points.
                         Button(tr("更多校准方式…", "More options…"), action: more).buttonStyle(.link)
+                            .help(tr("在设置中核对服务商用量或手动填写", "Check provider usage or enter a reading in Settings"))
                         Spacer()
                         Button(tr("取消", "Cancel")) { model.closeQuick() }
                             .keyboardShortcut(.cancelAction)

@@ -8,7 +8,7 @@ export TMPDIR="$work/"
 git archive refs/tags/v1.3.0 Sources/QuotaCore | tar -xf - -C "$work"
 swiftc -swift-version 6 -module-cache-path "$work/modules" -o "$work/old" \
     "$work"/Sources/QuotaCore/*.swift Tests/Rollback/RoundTrip.swift
-swiftc -swift-version 6 -module-cache-path "$work/modules" -D CURRENT -o "$work/current" \
+swiftc -swift-version 6 -package-name SurgeQuota -module-cache-path "$work/modules" -D CURRENT -o "$work/current" \
     Sources/QuotaCore/*.swift Tests/Rollback/RoundTrip.swift
 cd "$work"
 ./old create

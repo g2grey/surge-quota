@@ -220,6 +220,24 @@ final class LedgerTests: XCTestCase {
         try ledger.validate()
     }
 
+    func testLowerAllowanceConflictReportsSettledUsageWithoutWriting() throws {
+        var plan = makePlan(cap: 100)
+        var ledger = Ledger()
+        try ledger.save(plan, used: 60, sample: sample(0, ["in": 100]), now: now)
+        plan.quota = 80
+        let latest = sample(1, ["in": 130])
+        for used in [nil, Int64(70)] {
+            XCTAssertThrowsError(try ledger.save(plan, used: used, sample: latest, now: latest.date)) {
+                XCTAssertEqual($0 as? LedgerError, .truncation(used: 90))
+            }
+            XCTAssertEqual(ledger.accounts[plan.id]?.used, 60)
+            XCTAssertEqual(ledger.plans.first?.quota, 100)
+        }
+        try ledger.save(plan, used: 70, sample: latest, now: latest.date, allowTruncation: true)
+        XCTAssertEqual(ledger.accounts[plan.id]?.used, 70)
+        XCTAssertEqual(ledger.plans.first?.quota, 80)
+    }
+
     func testQuotaEditsKeepAdvancingCappedBaseline() throws {
         var plan = makePlan(cap: 100)
         var ledger = Ledger()

@@ -30,12 +30,26 @@ struct SystemOptions {
         }
     }
 
-    static func loginDescription(_ status: SMAppService.Status) -> String {
+    static func loginDescription(_ status: SMAppService.Status, requested: Bool) -> String {
         switch status {
-        case .enabled: return tr("已启用", "Enabled")
+        case .enabled: return requested ? "" : tr("系统仍启用了登录时启动", "Open at login is still enabled in System Settings")
         case .requiresApproval: return tr("等待系统设置中批准", "Awaiting approval in System Settings")
         case .notFound: return tr("未找到可注册的应用", "Application not found")
-        default: return tr("未注册", "Not registered")
+        case .notRegistered: return requested ? tr("尚未注册登录项", "Login item not registered") : ""
+        @unknown default: return tr("无法确认登录项状态", "Login item status unavailable")
+        }
+    }
+
+    static func notificationDescription(_ status: UNAuthorizationStatus, requested: Bool) -> String {
+        switch status {
+        case .authorized, .provisional: return ""
+        case .denied: return tr("已被系统禁用，请在系统设置中允许通知。", "Notifications are disabled in System Settings.")
+        case .notDetermined:
+            return requested
+                ? tr("尚未获得通知权限。请关闭再开启「允许通知」以请求权限。",
+                     "Permission hasn’t been granted. Turn notifications off and back on to request it.")
+                : tr("开启时将请求通知权限。", "Enabling alerts will request notification permission.")
+        default: return tr("请在系统设置中检查通知权限。", "Check notification permissions in System Settings.")
         }
     }
 }

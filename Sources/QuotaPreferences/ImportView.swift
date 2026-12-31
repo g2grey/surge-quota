@@ -1,18 +1,37 @@
 import QuotaCore
 import SwiftUI
 
-enum ImportMethod { case local, link }
+enum ImportMethod {
+    case local, link
+
+    func missingFieldHint(for selected: [ImportDraft], readable: Set<String>) -> String? {
+        let missing = selected.filter { $0.draft.limit.isEmpty }
+        if !missing.isEmpty {
+            if self == .local && missing.allSatisfy({ readable.contains($0.id) }) {
+                return tr("请读取或填写总额度", "Fetch or enter the allowance")
+            }
+            return tr("请填写总额度", "Enter the allowance")
+        }
+        if selected.contains(where: { !$0.hasReset }) {
+            return tr("请设置重置周期", "Choose a reset cycle")
+        }
+        return nil
+    }
+}
 
 struct ImportView: View {
     @ObservedObject var model: PreferencesModel
     let session: EditorSession
     let method: ImportMethod
+    let manual: () -> Void
+    let imported: (UUID, Int) -> Void
     let finish: @MainActor () -> Void
 
     @State private var input = ""
     @State private var rows = [ImportDraft]()
     @State private var initialFields = [ImportDraft.Fields]()
     @State private var discard = false
+    @State private var resetting = false
     @State private var task: Task<Void, Never>?
     @State private var saving = false
     @State private var error: String?
@@ -30,8 +49,11 @@ struct ImportView: View {
     }
 
     var body: some View {
+        let readable = method == .local ? toRead : []
         VStack(spacing: 0) {
             HStack {
+                BackButton(title: tr("返回套餐列表", "Back to Plans"), action: cancel)
+                    .disabled(saving)
                 Label(method == .local ? tr("从 Surge 导入", "Import from Surge") : tr("粘贴订阅链接", "Paste Subscription Link"),
                       systemImage: method == .local ? "square.and.arrow.down" : "link").font(.headline)
                 Spacer()
@@ -49,11 +71,11 @@ struct ImportView: View {
                 } else if rows.isEmpty {
                     emptyState
                 } else {
-                    table
+                    table(readable: readable)
                 }
             }.disabled(busy)
             Divider()
-            footer
+            footer(readable: readable)
         }
         .onAppear {
             guard model.editor === session, session.cancelImport == nil else { return }
@@ -66,16 +88,27 @@ struct ImportView: View {
             if method == .local { scan() } else { focusLink = true }
         }
         .onChange(of: dirty) { _, dirty in model.report(session, dirty: dirty) }
-        .onChange(of: discard) { _, showing in model.report(session, confirming: showing) }
+        .onChange(of: discard || resetting) { _, showing in model.report(session, confirming: showing) }
         .discardChanges($discard, onDiscard: finish)
+        .onExitUnlessHelping(perform: cancel, blocked: discard || resetting || busy)
+        .alert(tr("清除当前预览和输入？", "Clear this preview and edits?"), isPresented: $resetting) {
+            Button(tr("继续编辑", "Keep Editing"), role: .cancel) {}
+            Button(tr("清除", "Clear"), role: .destructive) {
+                input = ""
+                rows = []
+                initialFields = []
+                error = nil
+                if method == .local { scan() } else { focusLink = true }
+            }
+        }
     }
 
     private var linkEntry: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label(tr("请优先从 Surge 导入或手动添加", "Prefer importing from Surge or adding manually"),
                   systemImage: "lock.shield").font(.headline)
-            Text(tr("仅在无法直接导入时使用。订阅链接可能含访问令牌，请勿分享给他人或 AI 助手。",
-                    "Only use a link if direct import is unavailable. It may contain a token. Never share it with anyone or an AI assistant."))
+            Text(tr("链接可能含令牌，请勿分享给他人或 AI。",
+                    "The link may contain a token. Never share it with anyone or an AI assistant."))
                 .fixedSize(horizontal: false, vertical: true)
             SecureField(tr("粘贴 HTTPS 订阅链接", "Paste an HTTPS subscription URL"), text: $input)
                 .focused($focusLink).textFieldStyle(.roundedBorder).controlSize(.large)
@@ -88,8 +121,8 @@ struct ImportView: View {
             } else if !input.isEmpty {
                 Text(tr("请输入有效的 HTTPS 订阅链接。", "Enter a valid HTTPS subscription URL.")).foregroundStyle(.orange)
             }
-            Text(tr("点「读取订阅」后仅请求该地址一次，用于匹配本机节点并读取可用额度和用量。服务商能看到出口 IP 和完整请求路径。应用不保存链接，不修改 Surge。",
-                    "Read Subscription contacts the address once to match proxies and check for allowance and usage. The provider sees your public IP and request path. The app does not save the link or change Surge."))
+            Text(tr("点「读取订阅」仅请求一次。服务商可见出口 IP 和完整请求路径（含查询参数）。应用不保存链接，不修改 Surge。",
+                    "Read Subscription sends one request. The provider sees your public IP, full path and query. The app does not save the link or change Surge."))
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }.padding(40).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -102,32 +135,35 @@ struct ImportView: View {
                 if let error {
                     Text(error).foregroundStyle(.red)
                 } else {
-                    Text(tr("未找到可独立导入的订阅。可返回手动添加。",
-                            "No separate subscriptions found. Go back to add a plan manually."))
+                    Text(tr("未找到可独立导入的订阅。", "No separate subscriptions found."))
                 }
                 Button(tr("重新扫描", "Scan Again"), action: scan)
+                Button(tr("手动添加…", "Add Manually…"), action: manual)
             }
         }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var table: some View {
+    private func table(readable: Set<String>) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             if method == .local {
                 HStack(spacing: 12) {
-                    Text(tr("已在本机完成匹配。读取时仅访问所选订阅一次，补全空白读数，不保存链接。",
-                            "Matched locally. Fetch fills blank fields with one request per selected subscription. Links are not saved."))
+                    Text(tr("已在本机匹配。读取时对每个所选可读来源请求一次，只补空白。",
+                            "Matched locally. Fetch contacts each selected eligible source once and fills only blank fields."))
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button(tr("读取所选额度和用量", "Fetch Allowance & Usage"), action: fetch)
-                        .disabled(toRead.isEmpty).fixedSize()
-                        .help(tr("只请求勾选且支持读取的来源。服务商可能延迟更新或不提供用量。", "Only contact selected eligible sources. Readings can be delayed or unavailable."))
+                        .disabled(readable.isEmpty).fixedSize()
+                        .help(tr("不保存链接。服务商读数可能延迟或不完整。", "Links are not saved. Readings may be delayed or incomplete."))
                 }
             }
             HStack(spacing: 8) {
                 Text(tr("套餐名称", "Plan")).padding(.leading, 24).frame(maxWidth: .infinity, alignment: .leading)
                 Text(tr("总额度", "Allowance")).frame(width: 100)
                 Text(tr("本期已用", "Used")).frame(width: 108)
-                Text(tr("单位", "Unit")).frame(width: 71)
+                HStack(spacing: 2) {
+                    Text(tr("单位", "Unit"))
+                    InlineHelp(.units)
+                }.frame(width: 71)
                 Text(tr("重置周期", "Reset cycle")).frame(width: 94)
             }
             .padding(.horizontal, 10).font(.callout).foregroundStyle(.secondary)
@@ -138,11 +174,6 @@ struct ImportView: View {
                     }
                 }.padding(.vertical, 2)
             }
-            Text(UsageHelp.units + " " + UsageHelp.scope)
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Text(tr("已用量可留空，稍后校准。逐个设置自然月或固定天数，默认在本机时区 00:00 重置。",
-                    "Leave usage blank to calibrate later. Choose monthly or fixed days per plan. The default reset time is local midnight."))
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }.padding(.horizontal, 18).padding(.vertical, 16)
     }
 
@@ -169,14 +200,14 @@ struct ImportView: View {
                                                                 set: { binding.wrappedValue.draft.setUnit($0) })) {
                         ForEach(VolumeUnit.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }.labelsHidden().frame(width: 71)
-                    .help(tr("按服务商使用的单位显示，切换时自动换算。", "Use the provider’s unit. Amounts convert automatically."))
+                    .help(tr("切换单位只换算显示值。", "Switching units changes only the displayed amounts."))
                     ImportResetButton(row: binding).frame(width: 94)
                 }.disabled((!row.selected && !row.needsNodeReview) || blocked != nil)
             }
             .padding(.leading, row.needsNodeReview ? 24 : 0)
             .textFieldStyle(.roundedBorder)
             HStack(spacing: 8) {
-                Text(tr("\(row.matched) 个节点", "\(row.matched) proxies")).foregroundStyle(.secondary)
+                Text(proxyCountText(row.matched)).foregroundStyle(.secondary)
                 if let problem = blocked ?? issue {
                     Text(problem).foregroundStyle(.orange)
                 } else if row.failed {
@@ -252,19 +283,21 @@ struct ImportView: View {
         return row.draft.validationError
     }
 
-    private var footer: some View {
+    private func footer(readable: Set<String>) -> some View {
         HStack(spacing: 12) {
             if let error, !rows.isEmpty || pendingLink {
                 Text(error).foregroundStyle(.red).font(.callout).fixedSize(horizontal: false, vertical: true)
-            } else if !selected.isEmpty && !busy {
-                if selected.contains(where: { $0.draft.limit.isEmpty }) {
-                    Text(tr("请读取或填写总额度", "Fetch or enter the allowance")).foregroundStyle(.secondary)
-                } else if selected.contains(where: { !$0.hasReset }) {
-                    Text(tr("请设置重置周期", "Choose a reset cycle")).foregroundStyle(.secondary)
-                }
+            } else if !busy, let hint = method.missingFieldHint(for: selected, readable: readable) {
+                Text(hint).foregroundStyle(.secondary)
             }
             Spacer()
-            Button(tr("取消", "Cancel"), action: cancel).keyboardShortcut(.cancelAction).disabled(saving)
+            if busy && !saving {
+                Button(tr("停止", "Stop")) { task?.cancel() }
+            } else if !rows.isEmpty {
+                Button(method == .link ? tr("返回重新输入", "Enter Again") : tr("重新扫描", "Rescan")) {
+                    resetting = true
+                }.disabled(busy)
+            }
             if pendingLink {
                 Button(tr("读取订阅", "Read Subscription"), action: readLink)
                     .buttonStyle(.borderedProminent)
@@ -362,7 +395,7 @@ struct ImportView: View {
         saving = true
         run {
             try await model.onImport(batch)
-            if !Task.isCancelled { finish() }
+            if !Task.isCancelled, let first = batch.first { imported(first.plan.id, batch.count) }
         }
     }
 }
@@ -392,11 +425,20 @@ struct TextSuggestion: View {
     var canSetLimit = false
     let fill: () -> Void
 
+    // Show the source of the estimate in the same priority order as TextUsage.usage.
+    var formula: String? {
+        guard suggestion.used == nil else { return nil }
+        if suggestion.upload != nil && suggestion.download != nil {
+            return tr("已用 = 上传 + 下载", "Used = upload + download")
+        }
+        return suggestion.remaining == nil ? nil : tr("已用 = 总额 − 剩余", "Used = allowance − remaining")
+    }
+
     var body: some View {
         let used = suggestion.usage(quota: quota)
         HStack {
             VStack(alignment: .leading) {
-                Text(tr("来自订阅文字，请核对含义和单位。", "From subscription text. Check the meaning and units."))
+                Text(tr("来自订阅文字，请核对单位。", "From subscription text. Check the units."))
                 if let total = suggestion.total { Text(tr("总额约 ", "Allowance ≈ ") + total.label) }
                 if let value = suggestion.used { Text(tr("已用约 ", "Used ≈ ") + value.label) }
                 if let up = suggestion.upload, let down = suggestion.download {
@@ -404,12 +446,17 @@ struct TextSuggestion: View {
                 }
                 if let left = suggestion.remaining {
                     Text(tr("剩余约 ", "Remaining ≈ ") + left.label)
-                    if let used {
-                        Text(tr("已用 = 总额 − 剩余 ≈ ", "Used = allowance − remaining ≈ ") + Amount.display(used, in: unit))
-                    }
                 }
-                if used == nil {
-                    Text(tr("请先核对总额度与单位。", "Verify the allowance and unit first."))
+                if let used, let formula {
+                    Text(formula + " ≈ " + Amount.display(used, in: unit))
+                } else if used == nil {
+                    if canSetLimit && suggestion.total == nil {
+                        Text(tr("请先填写总额度。", "Enter the allowance first."))
+                    } else if canSetLimit && suggestion.remaining != nil {
+                        Text(tr("核对后点「填入」，本次只填总额度。", "Check the values, then click Fill in to enter just the allowance."))
+                    } else {
+                        Text(tr("请先核对总额度与单位。", "Verify the allowance and unit first."))
+                    }
                 }
             }.fixedSize(horizontal: false, vertical: true)
             Spacer()

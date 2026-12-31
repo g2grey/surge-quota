@@ -66,8 +66,9 @@ public final class PreferencesModel: ObservableObject {
         return session
     }
 
-    func report(_ session: EditorSession, dirty: Bool? = nil, busy: Bool? = nil, confirming: Bool? = nil) {
+    func report(_ session: EditorSession, dirty: Bool? = nil, busy: Bool? = nil, confirming: Bool? = nil, preview: Bool? = nil) {
         guard editor === session else { return }
+        if let preview, preview != bridge.preview { bridge.preview = preview }
         if let dirty, dirty != bridge.dirty { bridge.dirty = dirty }
         if let busy, busy != bridge.busy { bridge.busy = busy }
         if let confirming, confirming != bridge.confirming { bridge.confirming = confirming }
@@ -81,7 +82,7 @@ public final class PreferencesModel: ObservableObject {
         session.cancelProvider = nil
         _ = importing?()
         _ = checking?()
-        report(session, dirty: false, busy: false, confirming: false)
+        report(session, dirty: false, busy: false, confirming: false, preview: false)
         editor = nil
     }
 
@@ -92,6 +93,14 @@ public final class PreferencesModel: ObservableObject {
     func stamp(_ plan: Plan) -> EditStamp {
         EditStamp(plan: plan, version: editVersions[plan.id, default: 0], now: Date())
     }
+}
+
+private struct CalibrationSheet: Identifiable {
+    let session: EditorSession
+    let plan: Plan
+    let stamp: EditStamp
+    let target: SettingsTarget
+    var id: ObjectIdentifier { ObjectIdentifier(session) }
 }
 
 private enum Selection {
@@ -110,7 +119,7 @@ enum PinState {
     var description: String {
         switch self {
         case .shown: tr("已置顶，在菜单栏显示", "Pinned and visible in the menu bar")
-        case .overflow: tr("已置顶，超出前三项", "Pinned, outside the first three")
+        case .overflow: tr("已置顶 · 未显示", "Pinned · Not shown")
         case .automatic: tr("未置顶，默认显示", "Unpinned, visible by default")
         case .hidden: tr("未置顶", "Unpinned")
         }
@@ -143,40 +152,113 @@ public struct PreferencesView: View {
     @State private var listID = UUID()
     @State private var copied = false
 
-    public init(model: PreferencesModel, editID: UUID? = nil, add: Bool = false, matching: Bool = false) {
+    @State private var detailID: UUID?
+    @State private var managingAutomatic = false
+    @State private var sheet: CalibrationSheet?
+    @State private var guide = false
+    @State private var anchor: UUID?
+    private enum Control: Hashable { case name(UUID), color(UUID), action(UUID) }
+    @State private var origin: Control?
+    @State private var detailOrigin: DetailControl?
+    @FocusState private var focused: Control?
+
+    private func restoreRow() {
+        guard let anchor else { return }
+        focused = origin ?? .name(anchor)
+    }
+
+    public init(model: PreferencesModel, destination: SettingsTarget = .resume) {
         self.model = model
         self.bridge = model.bridge
-        let target = model.plans.first { $0.id == editID }
-        if (target != nil || add), let session = model.openEditor() {
-            let page: PlanEditor.Page = target == nil ? .details : matching ? .matching : .usage
-            _route = State(initialValue: (session, .plan(target ?? Plan(), target.map(model.stamp), page)))
+        guard let id = destination.id else { return }
+        guard let plan = model.plans.first(where: { $0.id == id }) else {
+            model.bridge.hint = tr("未找到这个套餐", "Plan no longer available")
+            return
+        }
+        guard let session = model.openEditor() else { return }
+        _anchor = State(initialValue: plan.id)
+        if case .matching = destination {
+            _route = State(initialValue: (session, .plan(plan, model.stamp(plan), .matching)))
+        } else {
+            _sheet = State(initialValue: CalibrationSheet(session: session, plan: plan,
+                                                         stamp: model.stamp(plan), target: destination))
         }
     }
 
     private func open(_ selection: Selection) {
-        if let session = model.openEditor() { route = (session, selection) }
+        guard let session = model.openEditor() else { return }
+        if case let .plan(plan, stamp, page) = selection, let stamp {
+            anchor = plan.id
+            if detailID == nil { origin = page == .colors ? .color(plan.id) : .action(plan.id) }
+            if page == .usage {
+                sheet = CalibrationSheet(session: session, plan: plan, stamp: stamp, target: .more(plan.id))
+                return
+            }
+        }
+        route = (session, selection)
     }
 
     private func finish(_ session: EditorSession) {
         guard route?.session === session else { return }
+        if case let .plan(plan, nil, _) = route?.selection,
+           model.plans.contains(where: { $0.id == plan.id }) { anchor = plan.id; origin = nil }
         model.closeEditor(session)
         route = nil
     }
 
+    private var backTitle: String {
+        if detailID != nil { return tr("返回套餐详情", "Back to Details") }
+        return page == .appearance ? tr("返回外观", "Back to Appearance") : tr("返回套餐列表", "Back to Plans")
+    }
+
+    // SwiftUI can clear the item on its own. Scope dismissal to the presented
+    // session so a delayed callback cannot end a newer edit.
+    private var presentedSheet: Binding<CalibrationSheet?> {
+        let presented = sheet
+        return Binding(get: { sheet }, set: { next in
+            guard let presented, next == nil, sheet?.id == presented.id else { return }
+            dismiss(presented)
+        })
+    }
+
+    private func dismiss(_ item: CalibrationSheet) {
+        guard sheet?.id == item.id else { return }
+        model.closeEditor(item.session)
+        sheet = nil
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
-            if let hint = bridge.hint {
+            if let hint = bridge.hint, sheet == nil {
                 Text(hint).font(.callout).foregroundStyle(.orange).padding(.top, 8)
             }
             if let route {
                 switch route.selection {
                 case .importing(let method):
-                    ImportView(model: model, session: route.session, method: method) { finish(route.session) }
+                    ImportView(model: model, session: route.session, method: method, manual: {
+                        finish(route.session)
+                        open(.plan(Plan(), nil, .details))
+                    }, imported: { first, count in
+                        anchor = first
+                        origin = nil
+                        finish(route.session)
+                        bridge.hint = tr("已导入 \(count) 个套餐", "Imported \(count) plans")
+                    }) { finish(route.session) }
                         .id(ObjectIdentifier(route.session))
                 case let .plan(plan, stamp, page):
                     PlanEditor(model: model, session: route.session, plan: plan, stamp: stamp,
-                               page: page) { finish(route.session) }
+                               page: page, backTitle: backTitle) { finish(route.session) }
                         .id(ObjectIdentifier(route.session))
+                }
+            } else if let id = detailID, let plan = model.plans.first(where: { $0.id == id }) {
+                if managingAutomatic {
+                    AutomaticSection(model: model, bridge: bridge, plan: plan) { managingAutomatic = false }
+                } else {
+                    PlanDetail(model: model, bridge: bridge, plan: plan, back: { detailID = nil },
+                               edit: { detailOrigin = .edit($0); open(.plan(plan, model.stamp(plan), $0)) },
+                               automatic: { detailOrigin = .automatic; managingAutomatic = true },
+                               origin: detailOrigin, adjusting: sheet != nil)
+                        .disabled(bridge.busy || model.quick != nil)
                 }
             } else {
                 overview
@@ -184,11 +266,38 @@ public struct PreferencesView: View {
         }
         .frame(minWidth: 610, minHeight: 490)
         .background(Color(nsColor: .windowBackgroundColor))
+        .sheet(item: presentedSheet, onDismiss: { if detailID == nil { restoreRow() } }) { item in
+            PlanEditor(model: model, session: item.session, plan: item.plan, stamp: item.stamp,
+                       page: .usage, target: item.target) {
+                dismiss(item)
+            }
+            .frame(width: 560, height: 450)
+            .interactiveDismissDisabled()
+        }
+        .onChange(of: model.plans.map(\.id)) { _, ids in
+            guard let detailID, !ids.contains(detailID) else { return }
+            self.detailID = nil
+            managingAutomatic = false
+            anchor = nil
+            origin = nil
+            bridge.hint = tr("未找到这个套餐", "Plan no longer available")
+        }
+        .task(id: bridge.hint) {
+            guard bridge.hint != nil else { return }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            bridge.hint = nil
+        }
     }
 
     private var overview: some View {
         VStack(spacing: 0) {
-            Picker(tr("设置", "Settings"), selection: $page) {
+            Picker(tr("设置", "Settings"), selection: Binding(get: { page }, set: { next in
+                guard next != page else { return }
+                anchor = nil
+                origin = nil
+                focused = nil
+                page = next
+            })) {
                 Label(tr("套餐", "Plans"), systemImage: "square.stack.3d.up").tag(Page.plans)
                 Label(tr("外观", "Appearance"), systemImage: "paintpalette").tag(Page.appearance)
                 Label(tr("通用", "General"), systemImage: "slider.horizontal.3").tag(Page.general)
@@ -203,12 +312,11 @@ public struct PreferencesView: View {
             case .appearance: appearance
             case .plans:
                 planList
-                Divider()
-                AgentGuideRow(guide: .add).padding(.horizontal, 20).padding(.vertical, 12)
             }
             Divider()
-            ConnectionBar(model: model, busy: bridge.busy)
+            ConnectionBar(model: model, busy: bridge.busy).id(page)
         }
+        .onExitUnlessHelping(blocked: bridge.confirming || guide || sheet != nil)
         .disabled(bridge.busy || model.quick != nil)
         .onChange(of: removing != nil || error != nil || clearingColors) { _, confirming in
             if !model.isEditing { bridge.confirming = confirming }
@@ -242,8 +350,7 @@ public struct PreferencesView: View {
             ContentUnavailableView {
                 Label(tr("添加第一个套餐", "Add your first plan"), systemImage: "chart.bar.xaxis")
             } description: {
-                Text(tr("从当前配置自动识别套餐，确认后再保存。也可以手动添加。",
-                        "Find plans in the active profile and review them before saving."))
+                Text(tr("从 Surge 导入，或手动添加。", "Import from Surge or add a plan manually."))
             } actions: {
                 addButtons
             }
@@ -265,11 +372,12 @@ public struct PreferencesView: View {
             .keyboardShortcut("n", modifiers: .command)
             .help(tr("自行填写额度，按策略组、名称前缀或单个节点分配流量。", "Enter an allowance and assign traffic by group, prefix or individual proxy."))
             Menu(tr("其他方式", "More")) {
+                Button(tr("AI 助手配置指引…", "AI Setup Guide…")) { guide = true }
                 Button(tr("粘贴订阅链接…", "Paste Subscription Link…")) { open(.importing(.link)) }
             }
             .fixedSize()
-            .help(tr("仅在无法直接导入时考虑粘贴链接。链接可能含凭据，优先从 Surge 导入或手动添加。",
-                     "Links may contain credentials. Prefer importing from Surge or adding manually."))
+            .popover(isPresented: $guide) { AgentGuideRow(guide: .add).frame(width: 400).padding() }
+            .help(tr("查看 AI 配置指引或粘贴订阅链接", "View the AI setup guide or paste a subscription link"))
         }
         .fixedSize()
     }
@@ -279,30 +387,61 @@ public struct PreferencesView: View {
         return VStack(spacing: 0) {
             HStack {
                 Text(model.plans.contains(where: \.pinned)
-                     ? tr("菜单栏显示前三个置顶套餐", "First three pins appear in the bar")
-                     : tr("未置顶时默认显示前三个套餐", "No pins. Showing the first three plans."))
+                     ? tr("菜单栏显示前 3 个置顶套餐", "Menu bar shows the first 3 pins")
+                     : tr("未置顶，菜单栏显示前 3 个套餐", "No pins. Showing the first 3 plans"))
                     .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 addButtons
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
-            List {
-                ForEach(model.plans) { plan in
-                    planRow(plan, order: order)
+            ScrollViewReader { proxy in
+                List {
+                    ForEach(model.plans) { plan in
+                        planRow(plan, order: order).id(plan.id)
+                    }
+                    .onMove { source, destination in
+                        reorder(order, source: source, to: destination)
+                    }
+                    .moveDisabled(bridge.busy || model.quick != nil)
                 }
-                .onMove { source, destination in
-                    reorder(order, source: source, to: destination)
+                .listStyle(.inset)
+                .id(listID)
+                .task {
+                    guard let anchor else { return }
+                    proxy.scrollTo(anchor)
+                    await Task.yield()
+                    restoreRow()
                 }
-                .moveDisabled(bridge.busy || model.quick != nil)
             }
-            .listStyle(.inset)
-            .id(listID)
+        }
+    }
+
+    private struct ColorShortcut: View {
+        let color: Color
+        let plan: Plan
+        let edit: () -> Void
+        @State private var hovering = false
+
+        var body: some View {
+            let action = tr("编辑「\(plan.name)」的配色", "Edit colors for “\(plan.name)”")
+            let mode = plan.appearance == nil ? tr("跟随全局", "Global colors") : tr("单独配色", "Custom colors")
+            Button(action: edit) {
+                Circle().fill(color).frame(width: 12, height: 12)
+                    .frame(width: 24, height: 24)
+                    .overlay { if hovering { Circle().strokeBorder(.secondary, lineWidth: 1).padding(2) } }
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+            .help(action + " · " + mode)
+            .accessibilityLabel(action)
+            .accessibilityValue(mode)
         }
     }
 
     private func planRow(_ plan: Plan, order: PlanOrder) -> some View {
-        let used = model.usage[plan.id]
+        let status = model.usageSummary(plan, feedback: error == nil)
         let index = order.ids.firstIndex(of: plan.id) ?? 0
         let pin = PinState(plan, in: model.plans)
         let action = plan.pinned ? tr("取消置顶", "Unpin") : tr("置顶到菜单栏", "Pin to menu bar")
@@ -319,43 +458,48 @@ public struct PreferencesView: View {
             .buttonStyle(.plain)
             .help(pin.description + " · " + action)
             .accessibilityLabel(action).accessibilityValue(pin.description)
-            VStack(alignment: .leading, spacing: 5) {
+            ColorShortcut(color: planColor(plan), plan: plan) { editColors(plan) }
+                .focused($focused, equals: .color(plan.id))
+            Button {
+                anchor = plan.id
+                origin = .name(plan.id)
+                detailOrigin = nil
+                detailID = plan.id
+            } label: {
                 HStack {
-                    Button { editColors(plan) } label: {
-                        colorDot(plan).frame(width: 18, height: 18).contentShape(Rectangle())
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(plan.name).font(.headline).foregroundStyle(.primary).lineLimit(1)
+                        Text(status).foregroundStyle(bridge.notices[plan.id] == nil ? Color.primary : Color.orange)
+                        if pin == .overflow { Text(pin.description).font(.caption) }
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(tr("编辑配色", "Edit colors"))
-                    .help(tr("单独调整此套餐的流量条和菜单栏颜色。", "Change this plan’s panel and menu bar colors."))
-                    Text(plan.name).font(.headline).lineLimit(1).help(plan.name)
-                    if pin == .overflow || pin == .automatic {
-                        Text(pin.description).font(.caption).foregroundStyle(.secondary).fixedSize()
-                    }
-                }
-                if let feedback = bridge.feedback, feedback.planID == plan.id, error == nil {
-                    Text(feedback.message).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                } else {
-                    let value = used.map { tr("已用 ", "Used ") + Amount.display($0, in: plan.unit) } ?? tr("待校准", "Not calibrated")
-                    Text("\(value) / \(Amount.display(plan.quota, in: plan.unit))")
-                        .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                }
+                    .font(.callout.monospacedDigit())
+                    Spacer()
+                    Image(systemName: "chevron.forward").font(.caption).foregroundStyle(.tertiary)
+                }.contentShape(Rectangle())
             }
-            Spacer()
-            HStack(spacing: 8) {
-                Button { reorder(order, source: IndexSet(integer: index), to: index - 1) } label: { Image(systemName: "chevron.up") }
-                    .disabled(index == 0).help(tr("上移", "Move up")).accessibilityLabel(tr("上移", "Move up"))
-                Button { reorder(order, source: IndexSet(integer: index), to: index + 2) } label: { Image(systemName: "chevron.down") }
-                    .disabled(index + 1 >= model.plans.count).help(tr("下移", "Move down")).accessibilityLabel(tr("下移", "Move down"))
+            .buttonStyle(.plain)
+            .focused($focused, equals: .name(plan.id))
+            .help(tr("查看「\(plan.name)」的套餐详情", "Show plan details for \(plan.name)"))
+            .accessibilityLabel(tr("查看「\(plan.name)」详情", "Show details for \(plan.name)"))
+            .accessibilityValue(pin == .overflow ? status + " · " + pin.description : status)
+            .accessibilityAction(named: tr("上移", "Move Up")) {
+                if index > 0 { reorder(order, source: IndexSet(integer: index), to: index - 1) }
             }
-            .buttonStyle(.borderless)
-            Button(tr("校准", "Calibrate")) { open(.plan(plan, model.stamp(plan), .usage)) }
-                .buttonStyle(.bordered)
-                .help(tr("输入服务商本期读数或核对已绑定来源，不清空 Surge 统计。", "Enter this cycle’s reading or check a linked source. Surge counters stay intact."))
-            Button(tr("编辑", "Edit")) { open(.plan(plan, model.stamp(plan), .details)) }
-                .buttonStyle(.bordered)
-                .help(tr("修改额度、周期、节点归属或单独配色。", "Edit allowance, reset schedule, matching or colors."))
+            .accessibilityAction(named: tr("下移", "Move Down")) {
+                if index + 1 < order.ids.count { reorder(order, source: IndexSet(integer: index), to: index + 2) }
+            }
+            if bridge.paused.contains(plan.id) {
+                StopAutomatic(model: model, bridge: bridge, plan: plan)
+            }
+            let matching = bridge.checkMatching.contains(plan.id)
+            Button(matching ? tr("检查归属", "Check Matching") : tr("校准…", "Adjust…")) {
+                open(.plan(plan, model.stamp(plan), matching ? .matching : .usage))
+            }.buttonStyle(.bordered)
+            .focused($focused, equals: .action(plan.id))
+            .help(matching ? tr("查看未匹配节点或归属冲突", "Check unmatched proxies or matching conflicts")
+                  : tr("核对服务商用量或手动填写", "Check provider usage or enter a reading manually"))
             Menu {
-                Button(tr("删除套餐…", "Delete Plan…"), role: .destructive) { removing = plan }
+                rowActions(plan, order: order, index: index)
             } label: {
                 Label(tr("更多操作", "More actions"), systemImage: "ellipsis.circle")
                     .labelStyle(.iconOnly)
@@ -363,11 +507,19 @@ public struct PreferencesView: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
+            .help(tr("调整顺序或删除套餐", "Reorder or delete this plan"))
         }
         .padding(.vertical, 8)
-        .contextMenu {
-            Button(tr("删除套餐…", "Delete Plan…"), role: .destructive) { removing = plan }
-        }
+        .contextMenu { rowActions(plan, order: order, index: index) }
+    }
+
+    @ViewBuilder private func rowActions(_ plan: Plan, order: PlanOrder, index: Int) -> some View {
+        Button(tr("上移", "Move Up")) { reorder(order, source: IndexSet(integer: index), to: index - 1) }
+            .disabled(index == 0)
+        Button(tr("下移", "Move Down")) { reorder(order, source: IndexSet(integer: index), to: index + 2) }
+            .disabled(index + 1 >= order.ids.count)
+        Divider()
+        Button(tr("删除套餐…", "Delete Plan…"), role: .destructive) { removing = plan }
     }
 
     private func reorder(_ order: PlanOrder, source: IndexSet, to destination: Int) {
@@ -408,12 +560,21 @@ public struct PreferencesView: View {
         open(.plan(plan, model.stamp(plan), .colors))
     }
 
-    private func colorDot(_ plan: Plan) -> some View {
-        Circle().fill(Color(nsColor: Palette.bar(plan, menu: false, dark: scheme == .dark, options: model.options)))
-            .frame(width: 12, height: 12)
+    private func planColor(_ plan: Plan) -> Color {
+        Color(nsColor: Palette.bar(plan, menu: false, dark: scheme == .dark, options: model.options))
     }
 
     private var appearance: some View {
+        ScrollViewReader { proxy in
+            appearanceForm.task {
+                guard let anchor else { return }
+                proxy.scrollTo(anchor)
+                focused = .color(anchor)
+            }
+        }
+    }
+
+    private var appearanceForm: some View {
         Form {
             ThemeSection(options: model.options, bridge: bridge) { next in
                 perform { try await model.onOptions(next) }
@@ -425,7 +586,7 @@ public struct PreferencesView: View {
                             editColors(plan)
                         } label: {
                             HStack {
-                                colorDot(plan)
+                                Circle().fill(planColor(plan)).frame(width: 12, height: 12)
                                 Text(plan.name).lineLimit(1)
                                 Spacer()
                                 Text(plan.appearance == nil ? tr("跟随全局", "Global") : tr("单独配色", "Custom"))
@@ -434,6 +595,7 @@ public struct PreferencesView: View {
                             }.contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .id(plan.id).focused($focused, equals: .color(plan.id))
                         .help(tr("单独配色会保留，切换主题不会覆盖它。", "Individual colors stay in place when you change themes."))
                     }
                 } header: {
@@ -453,22 +615,32 @@ public struct PreferencesView: View {
                     Text(tr("双行", "Two lines")).tag(QuotaCore.MenuStyle.stacked)
                 }
                 .pickerStyle(.segmented)
-                .help(tr("进度条可对照剩余时间。首字母适合空间有限时使用。", "Progress compares quota with time left. Initials save space."))
+                .help(styleHelp)
                 Toggle(tr("消耗偏快时使用警示色", "Use warning colors when ahead of pace"), isOn: option(\.warningColors))
                     .help(tr("仅改变流量条颜色，不影响状态文字、通知或计量。", "Only changes bar colors, leaving status text, alerts and metering intact."))
-                Stepper(value: option(\.reminders.fastPercent), in: 1...100) {
-                    HStack {
-                        Text(tr("消耗偏快阈值（界面和通知共用）", "High usage threshold (display and alerts)"))
-                        Spacer()
-                        Text("\(model.options.reminders.fastPercent)" + tr(" 个百分点", " pp")).monospacedDigit()
-                    }
+                HStack(spacing: 4) {
+                    let threshold = model.options.reminders.fastPercent
+                    let label = tr("消耗偏快阈值（界面和通知共用）", "High usage threshold (display and alerts)")
+                    Text(label)
+                    InlineHelp(.pace(threshold, warnings: model.options.warningColors))
+                    Spacer()
+                    Text("\(threshold)" + tr(" 个百分点", " pp")).monospacedDigit()
+                    Stepper(label, value: option(\.reminders.fastPercent), in: 1...100)
+                        .labelsHidden()
+                        .accessibilityValue("\(threshold)" + tr(" 个百分点", " percentage points"))
+                        .help(tr("设置剩余流量落后剩余时间多少个百分点时提示消耗偏快。",
+                                 "Set how far data left can trail time left before a high usage warning."))
                 }
-                .help(tr("剩余流量比剩余时间落后多少个百分点时提示消耗偏快。", "How far quota can trail time left, in percentage points, before a high usage warning."))
-                Text(tr("彩条表示剩余流量，竖线表示剩余时间。流量落后达到阈值时标记消耗偏快。开启警示色后，从一半阈值起提醒。",
-                        "The bar shows quota left and the marker shows time left. When the gap reaches the threshold, usage is marked ahead of pace. Warning colors start at half the threshold."))
-                    .font(.callout).foregroundStyle(.secondary)
             }
         }.formStyle(.grouped)
+    }
+
+    private var styleHelp: String {
+        switch model.options.style {
+        case .progress: tr("彩条表示剩余流量，竖线表示剩余时间。", "The bar shows data left. The marker shows time left.")
+        case .initials: tr("显示首字母和剩余百分比，节省菜单栏空间。", "Show initials and the remaining percentage to save space.")
+        case .stacked: tr("分两行显示套餐简称和剩余百分比。", "Show the plan label and remaining percentage on separate lines.")
+        }
     }
 
     private var general: some View {
@@ -480,7 +652,7 @@ public struct PreferencesView: View {
             }
             Section(tr("提醒", "Alerts")) {
                 Toggle(tr("允许通知", "Enable notifications"), isOn: option(\.reminders.enabled))
-                    .help(tr("启用时可能请求系统通知权限。关闭后仍显示用量状态。", "May request notification permission. Status remains visible when alerts are off."))
+                    .help(tr("关闭通知后仍显示用量状态。", "Usage stays visible when alerts are off."))
                 if !model.notificationStatus.isEmpty {
                     Text(model.notificationStatus).font(.caption).foregroundStyle(.secondary)
                 }
@@ -490,16 +662,15 @@ public struct PreferencesView: View {
                     reminder(tr("低余额", "Low balance"), \.reminders.low, \.reminders.lowPercent, "%")
                     Toggle(tr("消耗偏快", "High usage"), isOn: option(\.reminders.fast))
                         .help(tr("使用「外观」中的消耗偏快阈值，不受警示色开关影响。", "Uses the threshold in Appearance, even with warning colors off."))
-                    Text(tr("剩余流量降至所选比例或比剩余时间落后所选百分点时提醒。每个套餐、每类提醒每周期最多一次。",
-                            "Alert when quota left drops to the selected percentage or trails time left by the selected points. Once per type, plan and cycle."))
-                        .font(.callout).foregroundStyle(.secondary)
                 }
                 .disabled(!model.options.reminders.enabled)
+                Text(tr("每个套餐每类提醒每期最多一次。", "Each alert type appears at most once per plan per cycle."))
+                    .font(.callout).foregroundStyle(.secondary)
             }
             updates
             Section(tr("Agent 命令行", "Agent CLI")) {
                 Toggle(tr("允许本机命令行写入", "Allow local CLI writes"), isOn: option(\.cliWrite))
-                    .help(tr("同一用户下的程序均可校准用量。复制指引或查询时无需开启。", "Allows any app under this account to calibrate usage. Not needed to copy prompts or read summaries."))
+                    .help(tr("复制指引或查询用量无需开启。", "Copying prompts and reading usage don’t require write access."))
                 Text(tr("同一 macOS 用户下的程序可查询用量。开启后，这些程序也可校准用量。",
                         "Apps running as this macOS user can read usage. Enable writes to let them calibrate it too."))
                     .font(.callout).foregroundStyle(.secondary)
@@ -542,8 +713,8 @@ public struct PreferencesView: View {
                 set: saveUpdatePermission
             ))
             .help(tr("关闭后停止自动和手动更新检查。不会自动下载或安装。", "Turn off to stop all update checks. No automatic downloads or installs."))
-            Text(tr("开启后，每 24 小时最多自动检查一次 GitHub 公开仓库。GitHub 可见出口 IP。不会自动下载或安装。",
-                    "When enabled, the app checks the public repository at most once every 24 hours. GitHub sees your public IP. Nothing is downloaded or installed automatically."))
+            Text(tr("开启后每 24 小时最多自动检查一次。GitHub 可见出口 IP，不自动下载或安装更新。",
+                    "Automatic checks run at most once per 24 hours. GitHub sees your public IP. Updates never download or install automatically."))
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if bridge.updatePaused {
                 HStack {
@@ -563,13 +734,10 @@ public struct PreferencesView: View {
                     bridge.onCheck()
                 }.disabled(!enabled || bridge.checking)
                 .help(tr("向 GitHub 查询最新稳定版，可能受检查间隔限制。", "Ask GitHub for the latest stable release, subject to rate limits."))
-                if !enabled {
-                    Text(tr("不会连接 GitHub 检查更新", "No connections to GitHub for update checks"))
-                        .font(.callout).foregroundStyle(.secondary)
-                } else if bridge.checking {
+                if enabled && bridge.checking {
                     ProgressView().controlSize(.small)
                     Text(tr("正在检查…", "Checking…")).font(.callout).foregroundStyle(.secondary)
-                } else {
+                } else if enabled {
                     if let message = bridge.updateMessage {
                         Text(message).font(.callout).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -612,7 +780,6 @@ public struct PreferencesView: View {
 }
 
 struct ConnectionBar: View {
-    @State private var showingHelp = false
     @ObservedObject var model: PreferencesModel
     var busy: Bool
     var choosingNodes = false
@@ -624,13 +791,8 @@ struct ConnectionBar: View {
             else { Image(systemName: "waveform.path.ecg") }
             Text(model.connection.isEmpty ? tr("正在检查连接…", "Checking connection…") : model.connection)
                 .lineLimit(2).help(model.connection)
+            InlineHelp(.connection(installationOnly: installationOnly))
             Spacer()
-            Button(tr("查看帮助", "Help")) { showingHelp.toggle() }
-                .popover(isPresented: $showingHelp) {
-                    Text(tr("请只打开一个 Surge Mac 副本。导入需要 6.11.0 或更高版本，使用应用内置工具，无需安装 Skill 或设置 PATH。",
-                            "Open one copy of Surge Mac. Import needs 6.11.0 or later and uses its bundled CLI. No skill or PATH change is needed."))
-                        .frame(width: 260).padding()
-                }
             Button(installationOnly ? tr("重新检查", "Check again") : tr("重试", "Retry"), systemImage: "arrow.clockwise",
                    action: {
                        if installationOnly { model.onCheckInstallation() } else { model.onRetry() }

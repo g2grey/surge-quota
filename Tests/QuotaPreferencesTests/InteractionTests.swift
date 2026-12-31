@@ -206,10 +206,12 @@ final class InteractionTests: XCTestCase {
         provider.read(model, id: plan.id)
         await provider.task?.value
         XCTAssertFalse(model.bridge.busy)
+        XCTAssertTrue(model.bridge.preview)
         provider.apply(model, id: plan.id) { XCTFail("Failed writes must not close the editor") }
         XCTAssertTrue(model.bridge.busy)
         await provider.task?.value
         XCTAssertFalse(model.bridge.busy)
+        XCTAssertFalse(model.bridge.preview)
         XCTAssertNotNil(provider.message)
         XCTAssertTrue(model.editor === first)
         model.closeEditor()
@@ -239,7 +241,7 @@ final class InteractionTests: XCTestCase {
         window.ignoresMouseEvents = true
         defer { window.close() }
         for matching in [true, false] {
-            let view = PreferencesView(model: model, editID: plan.id, matching: matching)
+            let view = PreferencesView(model: model, destination: matching ? .matching(plan.id) : .provider(plan.id))
             let host = NSHostingView(rootView: view)
             window.contentView = host
             host.layoutSubtreeIfNeeded()
@@ -253,7 +255,7 @@ final class InteractionTests: XCTestCase {
             model.closeEditor()
             window.contentView = nil
         }
-        _ = PreferencesView(model: model, editID: UUID(), matching: true)
+        _ = PreferencesView(model: model, destination: .matching(UUID()))
         XCTAssertFalse(model.isEditing)
     }
 }

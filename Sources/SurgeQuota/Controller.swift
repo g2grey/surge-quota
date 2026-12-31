@@ -54,7 +54,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
     private(set) var item: NSStatusItem?
     private var checker: UpdateChecker?
     private var updateGeneration = 0
-    private var hintTask: Task<Void, Never>?
     private var feedbackTask: Task<Void, Never>?
     private var nextPanelError: String?
     private var panelSession = UUID()
@@ -64,13 +63,21 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
     private var unmatched = Set<UUID>()
     var missing: Set<UUID> { problem == nil && lastSuccess != nil ? unmatched : [] }
 
-    enum Pending { case settings(UUID?, Bool, Bool, Bool), quit }
+    enum Pending { case settings(SettingsTarget), quit }
     @Published private(set) var pending: Pending?
+
+    private var lifecycle = SettingsLifecycle()
+    private var confirmedPauses: Set<UUID>?
+    var quittingWithPause: Bool {
+        if case .quit = pending { return !preferences.bridge.paused.isEmpty }
+        return false
+    }
 
     var access: MenuAccess {
         let bridge = preferences.bridge
         return MenuAccess(editor: preferences.isEditing, dirty: bridge.dirty, busy: bridge.busy,
-                          confirming: bridge.confirming || pending != nil, quick: preferences.quick != nil,
+                          confirming: bridge.confirming || pending != nil, preview: bridge.preview,
+                          paused: !bridge.paused.isEmpty, quick: preferences.quick != nil,
                           quickDirty: preferences.quickDirty, quickSaving: preferences.quickSaving,
                           saving: editing, closing: closing, suspended: suspended,
                           sampling: refreshing, empty: state.ledger.plans.isEmpty)
@@ -186,14 +193,23 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         exit(result)
     }
 
+    func needsQuitConfirmation(acknowledged: Set<UUID>?) -> Bool {
+        let bridge = preferences.bridge
+        return bridge.dirty || bridge.preview || (!bridge.paused.isEmpty && acknowledged != bridge.paused)
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard journal != nil else { return .terminateNow }
+        let acknowledged = confirmedPauses
+        confirmedPauses = nil
         guard sender.modalWindow == nil, access.quit != .blocked else { NSSound.beep(); return .terminateCancel }
         if access.quickDirty {
             pending = .quit
             return .terminateCancel
         }
-        if access.dirty && !confirmDiscard() { return .terminateCancel }
+        if needsQuitConfirmation(acknowledged: acknowledged), !confirmDiscard(quitting: true) {
+            return .terminateCancel
+        }
         stopServices()
         let importing = preferences.cancelImport?()
         let checking = preferences.cancelProvider?()
@@ -209,18 +225,22 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
                 alert.messageText = tr("数据未能保存，仍然退出？", "Changes could not be saved. Quit anyway?")
                 alert.addButton(withTitle: tr("取消", "Cancel"))
                 alert.addButton(withTitle: tr("退出", "Quit"))
+                NSApp.activate()
                 let quit = alert.runModal() == .alertSecondButtonReturn
-                if !quit {
-                    closing = false
-                    if !suspended { checker?.resume() }
-                    startAgent()
-                    refresh()
-                    startWatcher()
-                }
+                if !quit { resumeAfterCancelledQuit() }
                 sender.reply(toApplicationShouldTerminate: quit)
             }
         }
         return .terminateLater
+    }
+
+    func resumeAfterCancelledQuit() {
+        guard closing else { return }
+        closing = false
+        if !suspended { checker?.resume() }
+        startAgent()
+        refresh()
+        startWatcher()
     }
 
     // Called after stopServices. The automatic task can itself be waiting for a
@@ -272,7 +292,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         editItem.submenu = edit
         menu.addItem(appItem)
         menu.addItem(editItem)
+        let file = NSMenu(title: tr("窗口", "Window"))
+        file.addItem(withTitle: tr("关闭", "Close"), action: #selector(closeTopWindow), keyEquivalent: "w").target = self
+        file.addItem(withTitle: tr("最小化", "Minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        let windowItem = NSMenuItem()
+        windowItem.submenu = file
+        menu.addItem(windowItem)
         NSApp.mainMenu = menu
+        NSApp.windowsMenu = file
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.item = item
         if let button = item.button {
@@ -296,13 +323,24 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         var currentUsage = [UUID: Int64]()
         var calibrated = [UUID: Date]()
         var issues = [UUID: Date]()
+        var notices = [UUID: String]()
+        var matching = Set<UUID>()
         for plan in state.ledger.plans {
             let meter = Meter(plan: plan, state: state, now: displayDate)
+            let presentation = Meter(plan: plan, state: state, now: displayDate, conflict: conflicts.contains(plan.id))
+            if let issue = MeterIssue(presentation, missing: missing.contains(plan.id)) {
+                notices[plan.id] = issue.title
+                if issue.matching { matching.insert(plan.id) }
+            }
             currentUsage[plan.id] = meter.used
             calibrated[plan.id] = meter.lastCalibratedAt
             issues[plan.id] = meter.issueAt
         }
         let bridge = preferences.bridge
+        let status: PreferencesBridge.SampleStatus = lastSuccess == nil ? .waiting : problem == nil ? .current : .stale
+        if bridge.sampleStatus != status { bridge.sampleStatus = status }
+        if bridge.notices != notices { bridge.notices = notices }
+        if bridge.checkMatching != matching { bridge.checkMatching = matching }
         if bridge.calibratedAt != calibrated { bridge.calibratedAt = calibrated }
         if bridge.issueAt != issues { bridge.issueAt = issues }
         if preferences.usage != currentUsage { preferences.usage = currentUsage }
@@ -409,10 +447,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         preferences.beginQuick(plan)
     }
 
-    func showMatching() {
+    var matchingTarget: SettingsTarget {
         let ids = missing.union(conflicts)
-        showSettings(editID: ids.count == 1 ? ids.first : nil, matching: true, list: true)
+        if ids.count == 1, let id = ids.first { return .matching(id) }
+        return .plans
     }
+
+    func showMatching() { showSettings(matchingTarget) }
 
     func resolvePending(discard: Bool) {
         guard let target = pending else { return }
@@ -420,16 +461,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         guard discard, !preferences.quickSaving else { return }
         preferences.closeQuick()
         switch target {
-        case .quit: NSApp.terminate(nil)
-        case let .settings(id, add, matching, list):
-            showSettings(editID: id, add: add, matching: matching, list: list)
+        case .quit:
+            confirmedPauses = preferences.bridge.paused
+            NSApp.terminate(nil)
+            confirmedPauses = nil
+        case let .settings(target): showSettings(target)
         }
     }
 
-    func showSettings(editID: UUID? = nil, add: Bool = false, matching: Bool = false, list: Bool = false) {
+    func showSettings(_ destination: SettingsTarget = .resume) {
         guard access.canNavigate, pending == nil else { return }
         if preferences.quickDirty {
-            pending = .settings(editID, add, matching, list)
+            pending = .settings(destination)
             return
         }
         preferences.closeQuick()
@@ -438,15 +481,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         if state.ledger.plans.isEmpty, emptyConnection == nil, problem == nil {
             checkEmptyInstallation(requireRunning: false)
         }
+        front(prepareSettingsWindow(destination))
+    }
+
+    /// Build or reuse the settings content without activating the app.
+    func prepareSettingsWindow(_ destination: SettingsTarget) -> NSWindow {
         if let window, window.contentViewController != nil,
-           access.keepEditor || (editID == nil && !add && !list) {
-            if access.keepEditor { showBusyHint() }
-            NSApp.activate()
-            window.makeKeyAndOrderFront(nil)
-            return
+           access.keepEditor || destination == .resume {
+            if access.keepEditor && destination != .resume { showBusyHint() }
+            return window
         }
-        let host = NSHostingController(rootView: PreferencesView(model: preferences, editID: editID, add: add, matching: matching))
-        host.sizingOptions = [.minSize]
+        let host = NSHostingController(rootView: PreferencesView(model: preferences, destination: destination))
+        // A wrapped explanation can measure as one character per line at the
+        // minimum proposed width. The window owns its explicit minimum size.
+        host.sizingOptions = []
         let target = window ?? NSWindow(contentRect: .init(x: 0, y: 0, width: 720, height: 600),
                                         styleMask: [.titled, .closable, .resizable, .miniaturizable],
                                         backing: .buffered, defer: false)
@@ -459,28 +507,64 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         target.setContentSize(window == nil ? NSSize(width: 720, height: 600) : oldSize)
         if window == nil { target.center() }
         window = target
-        NSApp.activate()
-        target.makeKeyAndOrderFront(nil)
+        return target
     }
 
-    private func showBusyHint() {
-        hintTask?.cancel()
-        preferences.bridge.hint = tr("请先完成当前操作", "Finish the current operation first")
-        hintTask = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(2)) } catch { return }
-            self?.preferences.bridge.hint = nil
+    private func front(_ target: NSWindow) {
+        lifecycle.open()
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        if target.isMiniaturized { target.deminiaturize(nil) }
+        NSApp.activate()
+        target.makeKeyAndOrderFront(nil)
+        target.attachedSheet?.makeKey()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard let window, window.contentViewController != nil, !closing else { return true }
+        front(window)
+        return false
+    }
+
+    @objc func closeTopWindow() {
+        guard let window, window.contentViewController != nil else { return }
+        if NSApp.keyWindow is NSColorPanel { NSApp.keyWindow?.performClose(nil); return }
+        guard window.isVisible, !window.isMiniaturized else { return }
+        if window.attachedSheet != nil {
+            preferences.bridge.closeRequest += 1
+        } else {
+            window.performClose(nil)
         }
     }
 
-    private func confirmDiscard() -> Bool {
-        preferences.bridge.confirming = true
-        defer { preferences.bridge.confirming = false }
-        window?.makeKeyAndOrderFront(nil)
+    private func showBusyHint() {
+        preferences.bridge.hint = tr("请先完成当前操作", "Finish the current operation first")
+    }
+
+    private func confirmDiscard(quitting: Bool = false) -> Bool {
+        let bridge = preferences.bridge
+        bridge.confirming = true
+        defer { bridge.confirming = false }
+        if let window, window.contentViewController != nil { front(window) }
+        else { NSApp.activate() }
+        let previewOnly = !quitting && bridge.preview && !bridge.dirty
         let alert = NSAlert()
-        alert.messageText = tr("放弃未保存的更改？", "Discard unsaved changes?")
-        alert.addButton(withTitle: tr("继续编辑", "Keep editing"))
-        alert.addButton(withTitle: tr("放弃更改", "Discard changes"))
+        alert.messageText = quitting ? tr("退出 Surge Quota？", "Quit Surge Quota?")
+            : previewOnly ? tr("放弃本次读数？", "Discard this reading?") : tr("放弃本次更改？", "Discard changes?")
+        var consequences = [String]()
+        if bridge.dirty { consequences.append(tr("未保存的输入将丢失。", "Unsaved input will be lost.")) }
+        if bridge.preview { consequences.append(tr("本次读数将被放弃，本机用量不变。", "This preview will be discarded without changing usage.")) }
+        if quitting && !bridge.paused.isEmpty { consequences.append(Self.pauseRisk) }
+        alert.informativeText = consequences.joined(separator: "\n")
+        alert.addButton(withTitle: quitting ? tr("取消退出", "Cancel")
+            : previewOnly ? tr("继续核对", "Keep Reviewing") : tr("继续编辑", "Keep editing"))
+        alert.addButton(withTitle: quitting ? tr("仍然退出", "Quit Anyway")
+            : previewOnly ? tr("放弃读数", "Discard Reading") : tr("放弃更改", "Discard changes")).hasDestructiveAction = true
         return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    static var pauseRisk: String {
+        tr("自动校准关闭未保存，重启后可能恢复。", "Turning off automatic adjustments wasn't saved. They may resume after restart.")
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -488,16 +572,23 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
             showBusyHint()
             return false
         }
-        return !access.dirty || confirmDiscard()
+        return !(access.dirty || access.preview) || confirmDiscard()
     }
 
     func windowWillClose(_ notification: Notification) {
-        hintTask?.cancel()
+        guard let window, notification.object as? NSWindow === window else { return }
         preferences.bridge.hint = nil
         preferences.bridge.feedback = nil
         preferences.closeEditor()
+        // System sheets and list alerts can exist without an EditorSession.
+        preferences.bridge.confirming = false
         provider = nil
-        (notification.object as? NSWindow)?.contentViewController = nil
+        window.contentViewController = nil
+        let ticket = lifecycle.close()
+        Task { @MainActor [weak self] in
+            guard let self, lifecycle.shouldHide(ticket), !closing else { return }
+            NSApp.setActivationPolicy(.accessory)
+        }
     }
 
     private func apply(_ updated: Snapshot, sample: Sample? = nil) {
@@ -706,8 +797,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
             guard let self else { throw CancellationError() }
             do { try await self.setAutomatic(id, stamp: stamp, enabled: enabled) }
             catch let error as UserError { throw error }
+            catch LedgerError.staleEdit { throw Self.stalePlan }
+            catch is ImportError { throw Self.changedSource }
             catch let diagnostic as SurgeError { throw UserError(Self.message(diagnostic)) }
-            catch { throw UserError(AutomaticCoordinator.changed) }
+            catch { throw UserError(Self.message(error)) }
         }
         preferences.diagnostic = { $0 is SurgeError ? Self.message($0) : nil }
         preferences.onCheckInstallation = { [weak self] in self?.checkEmptyInstallation() }
@@ -838,7 +931,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
     }
 
     private func perform(stamp: EditStamp? = nil, allowTruncation: Bool = false,
-                         feedback: FeedbackTarget? = nil, _ build: () async throws -> Edit) async throws {
+                         feedback: FeedbackTarget? = nil, staleError: UserError? = nil,
+                         _ build: () async throws -> Edit) async throws {
         guard !editing, !closing, !suspended, let journal else {
             throw UserError(tr("请稍后重试", "Please try again shortly"), code: .busy)
         }
@@ -867,11 +961,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
             if let sample { resets.finished(sampled: sample.date, at: Date()) }
         } catch let error as UserError {
             throw error
-        } catch LedgerError.truncation {
+        } catch let LedgerError.truncation(used) {
             lastRun = .distantPast
-            throw UserError(tr("最新用量超过新额度。请刷新并重新确认。", "Usage now exceeds the new allowance. Refresh and confirm again."))
+            throw AllowanceConflict(used: used)
         } catch LedgerError.staleEdit {
-            throw UserError(tr("套餐或周期已变化，请重新打开。", "The plan or cycle changed. Reopen the editor."), code: .stale)
+            throw staleError ?? UserError(tr("套餐或周期已变化，请重新打开。", "The plan or cycle changed. Reopen the editor."), code: .stale)
         } catch let error as AgentFailure {
             throw error
         } catch let error as ImportError {
@@ -901,13 +995,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
 
     private func updateSystemStatus() {
         guard Bundle.main.bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier != nil else { return }
-        preferences.loginStatus = SystemOptions.loginDescription(SMAppService.mainApp.status)
+        preferences.loginStatus = SystemOptions.loginDescription(SMAppService.mainApp.status, requested: state.options.login)
         Task {
-            switch await UNUserNotificationCenter.current().notificationSettings().authorizationStatus {
-            case .authorized, .provisional: preferences.notificationStatus = tr("系统允许通知", "Notifications allowed")
-            case .denied: preferences.notificationStatus = tr("已被系统禁用", "Disabled in System Settings")
-            default: preferences.notificationStatus = tr("开启时再请求权限", "Permission requested when enabled")
-            }
+            let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+            preferences.notificationStatus = SystemOptions.notificationDescription(status, requested: state.options.reminders.enabled)
         }
     }
 
@@ -949,6 +1040,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
 }
 
 extension Controller {
+    private static var stalePlan: UserError {
+        UserError(tr("套餐或周期已变化，请重新核对。", "Plan or cycle changed. Check again."), code: .stale)
+    }
+
+    private static var changedSource: UserError {
+        UserError(tr("订阅来源已变化，请重新核对。", "Subscription source changed. Check again."), code: .stale)
+    }
+
     private func eligiblePlan(_ id: UUID, _ stamp: EditStamp) throws -> Plan {
         guard !suspended, !closing, let plan = state.ledger.plans.first(where: { $0.id == id }),
               stamp.matches(plan, version: preferences.editVersions[id, default: 0], now: Date())
@@ -970,14 +1069,14 @@ extension Controller {
             }
             return
         }
-        guard let check = provider, check.stamp == stamp, !bridge.dirty, check.progress == nil else {
-            throw UserError(AutomaticCoordinator.changed)
-        }
         let plan = try eligiblePlan(id, stamp)
+        guard let check = provider, check.stamp == stamp, !bridge.dirty, check.progress == nil else {
+            throw Self.changedSource
+        }
         let source = try await client.providerSource(for: id, plans: state.ledger.plans)
-        guard source == check.source else { throw UserError(AutomaticCoordinator.changed) }
+        guard source == check.source else { throw Self.changedSource }
         let baseline = try await automatic.updateTime(for: source.resource)
-        try await perform(stamp: stamp) {
+        try await perform(stamp: stamp, staleError: Self.stalePlan) {
             guard self.provider?.source == source, !bridge.dirty, !self.conflicts.contains(id),
                   !self.missing.contains(id), self.state.ledger.accounts[id]?.calibrated == true,
                   self.state.ledger.accounts[id]?.uncertain == false else {
@@ -1001,6 +1100,8 @@ extension Controller {
                 _ = try self.eligiblePlan(id, stamp)
                 self.provider = ProviderCheck(source: source, stamp: stamp)
                 return source.host
+            } catch LedgerError.staleEdit {
+                throw Self.stalePlan
             } catch let diagnostic as SurgeError {
                 throw UserError(Self.message(diagnostic))
             } catch {

@@ -7,6 +7,11 @@ struct PlanDraft: Equatable {
     var prefixes: String
     private var input = ""
     private var readingStarted: Date?
+    private var inputCycle: Cycle?
+    var readingCycleChanged: Bool {
+        guard let readingStarted, plan.fixedReset?.valid != false else { return false }
+        return inputCycle != Cycle(plan: plan, at: readingStarted)
+    }
     var reading: String {
         get { input }
         set { setReading(newValue, at: Date()) }
@@ -27,8 +32,11 @@ struct PlanDraft: Equatable {
 
     /// A format or unit change must not make an old reading look current.
     mutating func setReading(_ value: String, at date: Date) {
-        if input.isEmpty { readingStarted = date }
-        if value.isEmpty { readingStarted = nil }
+        if input.isEmpty {
+            readingStarted = date
+            inputCycle = plan.fixedReset?.valid == false ? nil : Cycle(plan: plan, at: date)
+        }
+        if value.isEmpty { readingStarted = nil; inputCycle = nil }
         input = value
     }
 
@@ -70,6 +78,13 @@ struct PlanDraft: Equatable {
         }
         return tr("新额度低于本期已用量，超出部分将被截断。再次调高额度无法恢复原值。",
                   "This allowance is below current usage. Any excess will be permanently discarded.")
+    }
+
+    var basicsError: String? {
+        var draft = self
+        draft.reading = ""
+        draft.prefixes = ""
+        return draft.validationError
     }
 
     var validationError: String? {
@@ -119,7 +134,9 @@ struct MatchPreview {
     init(plan: Plan, others: [Plan], nodes: [Node]) {
         let result = Ownership(plans: others.filter { $0.id != plan.id } + [plan], nodes: nodes)
         matched = Set(result.owners.compactMap { $0.value == plan.id ? $0.key : nil })
-        conflicts = result.conflicts
+        // Ownership covers all plans. Manual selections take precedence over group matches.
+        let manual = Set(others.filter { $0.id != plan.id }.flatMap(\.nodeIDs))
+        var relevant = Set<String>()
         unmatched = result.unmatched
         let priorManual = others.first { $0.id == plan.id }?.nodeIDs ?? []
         let newManual = plan.nodeIDs.subtracting(priorManual)
@@ -138,11 +155,16 @@ struct MatchPreview {
             let count = node.groups.keys.filter { plan.groupIDs.contains($0) }.count
                 + plan.prefixes.filter { node.name.hasPrefix($0) }.count
                 + (plan.nodeIDs.contains(node.id) ? 1 : 0)
+            if result.conflicts.contains(node.id),
+               plan.nodeIDs.contains(node.id) || (count > 0 && !manual.contains(node.id)) {
+                relevant.insert(node.id)
+            }
             if count > 1 { overlap.insert(node.id) }
             if count > 0, let owner = result.owners[node.id], owner != plan.id {
                 elsewhere.insert(node.id)
             }
         }
+        conflicts = relevant
         self.elsewhere = elsewhere
         duplicates = overlap
     }

@@ -2,12 +2,13 @@ import Foundation
 import SwiftUI
 import XCTest
 import QuotaCore
+@testable import QuotaPreferences
 @testable import QuotaSurge
 @testable import SurgeQuota
 
 private enum Scenario {
     case increase, review, cancel, failure, mismatch, doubleSubmit, zero, decrease
-    case gap, concurrent, stop, direction, ignore, stopCLI, resourceRecovery
+    case gap, concurrent, stop, direction, ignore, stopCLI, resourceRecovery, revokePreview, flushFailure
 }
 
 private actor FakeProvider {
@@ -33,6 +34,8 @@ private actor FakeProvider {
 }
 
 @MainActor final class AutomaticOwnerTests: XCTestCase {
+    func testManualPreviewSurvivesRevocationAndCannotRestoreConsent() async throws { try await exercise(.revokePreview) }
+    func testCancelledQuitAfterFlushFailureKeepsPauseAndRestartsSampling() async throws { try await exercise(.flushFailure) }
     func testOnlyANewVerifiedUpdateMakesOneRequest() async throws { try await exercise(.increase) }
     func testLargeReadingIsTransientAndManuallyConfirmable() async throws { try await exercise(.review) }
     func testDisableDuringRequestRejectsLateReading() async throws { try await exercise(.cancel) }
@@ -95,7 +98,10 @@ private actor FakeProvider {
           fi
           echo x >> scans; cat profile ;;
         '--raw external-resource list')
-          if [ -f stop ]; then echo $$ > pid; exec sleep 15; fi
+          if [ -f stop ]; then
+            echo $$ > pid.pending && mv pid.pending pid
+            exec sleep 15
+          fi
           echo x >> checks; cat resources ;;
         *) exit 1 ;;
         esac
@@ -158,6 +164,62 @@ private actor FakeProvider {
         XCTAssertEqual(try Data(contentsOf: scans), before)
         let count = await provider.calls
         XCTAssertEqual(count, 0)
+        if scenario == .revokePreview {
+            let model = controller.preferences
+            XCTAssertTrue(controller.canAutomate)
+            let editor = try XCTUnwrap(model.openEditor())
+            XCTAssertFalse(controller.canAutomate)
+            let manual = ProviderSession()
+            editor.cancelProvider = { manual.cancel(model) }
+            manual.resolve(model, id: plan.id, stamp: stamp)
+            await manual.task?.value
+            manual.read(model, id: plan.id)
+            await manual.task?.value
+            let preview = try XCTUnwrap(manual.preview)
+            XCTAssertTrue(model.bridge.preview)
+            try await model.bridge.onAutomatic(plan.id, stamp, false)
+            XCTAssertTrue(model.bridge.preview)
+            XCTAssertEqual(manual.preview?.used, preview.used)
+            XCTAssertNil(try file.load().ledger.accounts[plan.id]?.grant)
+            XCTAssertEqual(try file.load().ledger.accounts[plan.id]?.used, 0)
+            manual.apply(model, id: plan.id) { model.closeEditor(editor) }
+            await manual.task?.value
+            XCTAssertFalse(model.isEditing)
+            XCTAssertFalse(model.bridge.preview)
+            XCTAssertEqual(try file.load().ledger.accounts[plan.id]?.used, preview.used)
+            XCTAssertNil(try file.load().ledger.accounts[plan.id]?.grant)
+            let reads = await provider.calls
+            XCTAssertEqual(reads, 1)
+            return
+        }
+        if scenario == .flushFailure {
+            let ledger = dir.appendingPathComponent("state.json")
+            let backup = dir.appendingPathComponent("saved")
+            let fm = FileManager.default
+            try fm.moveItem(at: ledger, to: backup)
+            try fm.createDirectory(at: ledger, withIntermediateDirectories: false)
+            do {
+                try await controller.preferences.bridge.onAutomatic(plan.id, stamp, false)
+                XCTFail("Expected revoke write failure")
+            } catch { XCTAssertTrue(controller.preferences.bridge.paused.contains(plan.id)) }
+            controller.stopServices()
+            do {
+                try await controller.finishServices()
+                XCTFail("Expected final flush to fail")
+            } catch is StorageError {}
+            try fm.removeItem(at: ledger)
+            try fm.moveItem(at: backup, to: ledger)
+            let previous = try XCTUnwrap(controller.lastSuccess)
+            controller.resumeAfterCancelledQuit()
+            while controller.refreshing { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertGreaterThan(try XCTUnwrap(controller.lastSuccess), previous)
+            XCTAssertFalse(controller.access.closing)
+            XCTAssertTrue(controller.preferences.bridge.paused.contains(plan.id))
+            XCTAssertEqual(controller.access.quit, .confirm)
+            let reads = await provider.calls
+            XCTAssertEqual(reads, 0)
+            return
+        }
         if scenario == .resourceRecovery {
             for (index, response) in [malformed, missing].enumerated() {
                 try write("resources", response)
@@ -373,6 +435,12 @@ private actor FakeProvider {
         XCTAssertNotNil(result.checkedAt)
         XCTAssertNotNil(result.adjustedAt)
         XCTAssertNotEqual(controller.preferences.editVersions[plan.id, default: 0], 0)
+        let model = controller.preferences
+        let editor = try XCTUnwrap(model.openEditor())
+        let afterAdjustment = model.stamp(plan)
+        model.report(editor, dirty: true)
+        var draft = plan
+        draft.shortName = "Edited"
         let ledger = dir.appendingPathComponent("state.json")
         let backup = dir.appendingPathComponent("backup")
         let fm = FileManager.default
@@ -382,11 +450,24 @@ private actor FakeProvider {
             try await controller.preferences.bridge.onAutomatic(plan.id, stamp, false)
             XCTFail("Disable should report persistence failure")
         } catch { XCTAssertTrue(controller.preferences.bridge.paused.contains(plan.id)) }
+        XCTAssertTrue(model.bridge.dirty)
+        XCTAssertTrue(model.editor === editor)
+        XCTAssertFalse(controller.canAutomate)
         try fm.removeItem(at: ledger)
         try fm.moveItem(at: backup, to: ledger)
         try fm.removeItem(at: cli)
         do { try await controller.preferences.bridge.onAutomatic(plan.id, stamp, false) }
         catch { XCTFail("Disable failed: \(error)"); return }
-        XCTAssertNil(try file.load().ledger.accounts[plan.id]?.grant)
+        let revoked = try file.load()
+        XCTAssertNil(revoked.ledger.accounts[plan.id]?.grant)
+        XCTAssertEqual(revoked.ledger.plans.first?.shortName, plan.shortName)
+        XCTAssertTrue(model.bridge.dirty)
+        XCTAssertFalse(model.bridge.paused.contains(plan.id))
+        XCTAssertTrue(afterAdjustment.matches(plan, version: model.editVersions[plan.id, default: 0], now: Date()))
+        try await model.onSave(draft, nil, afterAdjustment, false)
+        model.closeEditor(editor)
+        let saved = try file.load()
+        XCTAssertEqual(saved.ledger.plans.first?.shortName, "Edited")
+        XCTAssertNil(saved.ledger.accounts[plan.id]?.grant)
     }
 }

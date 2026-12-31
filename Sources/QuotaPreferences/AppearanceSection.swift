@@ -50,15 +50,19 @@ struct AppearanceSection: View {
     @Binding var plan: Plan
     let options: Options
     var global = false
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        let preview = ColorPreview(plan: plan, options: options, dark: scheme == .dark)
         Section {
             ForEach(ColorSlot.allCases, id: \.self) { slot in
                 ColorLine(slot: slot, plan: $plan, options: options)
             }
             HStack(spacing: 12) {
-                Text(tr("预览", "Preview")).foregroundStyle(.secondary)
-                ColorPreview(plan: plan, options: options)
+                Text(tr("示例预览", "Sample preview")).foregroundStyle(.secondary)
+                preview
+                    .help(tr("对比度不足时暂用系统色，保留原选色。",
+                             "Low contrast temporarily switches the preview to system colors. Your choices are kept."))
                 if !global {
                     Button(tr("跟随全局", "Use global theme")) { plan.appearance = nil }
                         .disabled(plan.appearance == nil)
@@ -66,9 +70,9 @@ struct AppearanceSection: View {
                                  "Clear this plan’s colors and follow the global theme."))
                 }
             }
-            Text(tr("预览使用示例用量。对比度不足时临时显示系统色，保留原选色。",
-                    "Preview uses sample usage. Low contrast colors temporarily use system colors. Your choices are preserved."))
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let notice = preview.contrastNotice {
+                Text(notice).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         } header: {
             if global {
                 Text(tr("统一配色", "Shared colors"))
@@ -210,16 +214,42 @@ struct HexEditor: View {
 }
 
 struct ColorPreview: View {
-    let plan: Plan
-    let options: Options
-    var ratio: CGFloat = 0.65
-    @Environment(\.colorScheme) private var scheme
-    private var dark: Bool { scheme == .dark }
-    private var style: QuotaCore.MenuStyle { options.style }
+    private let label: String
+    private let style: QuotaCore.MenuStyle
+    private let ratio: CGFloat
+    private let panelBar: Palette.ResolvedColor
+    private let menuBar: Palette.ResolvedColor?
+    private let text: Palette.ResolvedColor
+
+    init(plan: Plan, options: Options, dark: Bool, ratio: CGFloat = 0.65) {
+        let colors = plan.appearance ?? options.colors(for: plan.id)
+        label = QuotaText.label(plan, style: options.style)
+        style = options.style
+        self.ratio = ratio
+        panelBar = Palette.resolve(.bar, in: colors, dark: dark)
+        menuBar = options.style == .progress ? Palette.resolve(.menuBar, in: colors, dark: dark) : nil
+        text = Palette.resolve(.text, in: colors, dark: dark)
+    }
+
+    var substitutedSlots: [ColorSlot] {
+        var slots = [ColorSlot]()
+        if panelBar.lowContrast { slots.append(.bar) }
+        if menuBar?.lowContrast == true { slots.append(.menuBar) }
+        if text.lowContrast { slots.append(.text) }
+        return slots
+    }
+
+    var contrastNotice: String? {
+        let slots = substitutedSlots
+        guard !slots.isEmpty else { return nil }
+        let names = slots.map(\.title).joined(separator: tr("、", ", "))
+        return tr("\(names)对比度不足，预览暂用系统色。原选色已保留。",
+                  "The preview uses system colors for \(names) due to low contrast. Your choices are kept.")
+    }
 
     var body: some View {
         HStack(spacing: 10) {
-            sampleBar(menu: false)
+            sampleBar(panelBar.color, menu: false)
             Divider().frame(height: 21)
             menuPreview
         }
@@ -227,7 +257,6 @@ struct ColorPreview: View {
     }
 
     private var menuPreview: some View {
-        let label = QuotaText.label(plan, style: style)
         let name = Text(label.isEmpty ? "—" : label).lineLimit(1).frame(maxWidth: 55)
         let value = Text("\(Int((ratio * 100).rounded()))%").monospacedDigit().fontWeight(.semibold)
         return VStack(spacing: 1) {
@@ -236,20 +265,20 @@ struct ColorPreview: View {
                 value
             } else {
                 HStack(spacing: 4) { name; value }
-                if style == .progress { sampleBar(menu: true) }
+                if let menuBar { sampleBar(menuBar.color, menu: true) }
             }
         }
         .frame(width: 82)
         .font(.system(size: style == .initials ? 12 : 10, weight: .medium))
-        .foregroundStyle(Color(nsColor: Palette.text(plan, dark: dark, options: options)))
+        .foregroundStyle(Color(nsColor: text.color))
     }
 
-    private func sampleBar(menu: Bool) -> some View {
+    private func sampleBar(_ color: NSColor, menu: Bool) -> some View {
         let height: CGFloat = menu ? 3 : 7
         return GeometryReader { geo in
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(menu ? 0.24 : 0.11)).frame(height: height)
-                Capsule().fill(Color(nsColor: Palette.bar(plan, menu: menu, dark: dark, options: options)))
+                Capsule().fill(Color(nsColor: color))
                     .frame(width: geo.size.width * ratio, height: height)
                 Rectangle().fill(Color.primary).frame(width: menu ? 1 : 2, height: height + 5)
                     .background(Color(nsColor: .windowBackgroundColor).padding(-1))
@@ -299,6 +328,7 @@ struct NativeColorWell: NSViewRepresentable {
 
     static func dismantleNSView(_ well: NSColorWell, coordinator: Coordinator) {
         coordinator.select = nil
+        if well.isActive { NSColorPanel.shared.orderOut(nil) }
         well.deactivate()
     }
 }

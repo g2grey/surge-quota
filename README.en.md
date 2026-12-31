@@ -14,20 +14,24 @@ Surge Quota is an independent open-source app with no affiliation to Surge. It r
 
 ## Install
 
-**Surge Quota 1.4.1** requires Apple silicon and macOS 14 or later. Install and open Surge Mac. **Import from Surge, source discovery and provider checks require Surge Mac 6.11.0 or later.** Automatic checks also need successful subscription update times. Basic metering on earlier versions depends on counter and mapping support. Previous testing used macOS 27.3.1 and Surge Mac 6.13.1. Matching subscriptions to update times was verified on Surge Mac 6.13.1. The full automatic adjustment flow still needs live verification.
+This guide covers **Surge Quota 1.5.0 (build 12)**. It requires Apple silicon and macOS 14 or later. Install and open Surge Mac first.
+
+**Import from Surge, source discovery and provider checks require Surge Mac 6.11.0 or later.** Automatic checks also need successful subscription update times. Basic metering on earlier versions depends on counter and mapping support.
+
+Local testing used macOS 27.3.1 and Surge Mac 6.13.1. Previous testing verified that the app matches subscriptions to their update times. The full automatic adjustment flow still needs live verification.
 
 The app uses the `surge-cli` bundled with Surge Mac even if Terminal cannot find it. No separate CLI, PATH changes or Surge Skill are needed. Surge Quota includes its own Agent CLI. Leave writes off for assistant guidance. With no plans, **Check again** checks only installation and running status. **Import from Surge → Scan Again** reads local groups. If several copies exist, open only the one you want.
 
 > **Upgrading?** [Quit and back up the old app and its data](#upgrade-and-uninstall) before replacing it. Versions up to 1.2.0 cannot open the ledger if any plan uses **Fixed days**.
 
-1. On [GitHub Releases](https://github.com/g2grey/surge-quota/releases/latest), download the app archive ending in `-arm64.zip` and its matching `.zip.sha256` file. The `Source code (zip)` archive is for [building from source](#build-from-source).
+1. Choose a version on [GitHub Releases](https://github.com/g2grey/surge-quota/releases). Download the app archive ending in `-arm64.zip` and its matching `.zip.sha256` file from that release. The `Source code (zip)` archive is for [building from source](#build-from-source).
 2. Put just those two files in a new folder. Open Terminal in that folder and run the command below. Check that the output names your app archive and ends in `OK`. Stop if verification fails.
 
    ```sh
    shasum -a 256 -c SurgeQuota-*-arm64.zip.sha256
    ```
 
-3. Unzip the archive, drag `Surge Quota.app` to Applications and open it. Settings opens on first launch. After that, use the menu bar at the top of the screen. The app has no persistent Dock icon.
+3. Unzip the archive, drag `Surge Quota.app` to Applications and open it. Settings opens on first launch. The Dock icon stays while Settings is open. Click it to restore the minimized window. Closing Settings leaves Surge Quota running in the menu bar.
 
 The app is **ad-hoc signed and has not been notarized by Apple**. A matching checksum verifies file contents but cannot establish the publisher’s identity. If macOS blocks the app, keep your security settings in place and consult [Apple’s guidance](https://support.apple.com/en-us/102445) or build from source.
 
@@ -42,7 +46,7 @@ If each subscription has its own group in Surge, follow these steps. If you only
 <details>
 <summary>See an example with three plans</summary>
 
-![North and Pine reset monthly. Lake resets every 30 days. All three have an allowance and current usage.](docs/images/import-en.png)
+![Lake resets every 30 days. North and Pine still need reset cycles before import.](docs/images/import-en.png)
 
 </details>
 
@@ -51,7 +55,7 @@ If each subscription has its own group in Surge, follow these steps. If you only
 | Your situation | What to choose in Settings → Plans |
 | --- | --- |
 | Each provider has a separate subscription group | **Import from Surge**. If the same proxies also appear in a mixed group, import only the separate sources. |
-| You only have a mixed group or want to assign proxies yourself | **Add Manually**. Set the name, unit, allowance and reset cycle. Under **Matching**, choose groups, name prefixes or individual proxies. |
+| You only have a mixed group or want to assign proxies yourself | **Add Manually**. Set the name, unit, allowance and reset cycle. Under **Matching**, choose groups, name prefixes or individual proxies. Review optional starting usage in step three. **Previous** keeps your entries. |
 | You want to avoid contacting providers | Import from Surge and enter the numbers yourself, or add a plan manually. You can skip fetching in either case. |
 | Direct import is unavailable and you have a trusted HTTPS link | **More → Paste Subscription Link…**. Read the privacy note below first. |
 
@@ -64,7 +68,7 @@ If the names have no distinct prefix, select individual proxies. Those selection
 
 </details>
 
-**Subscription URLs may include access tokens. Keep them private, including when using an AI assistant.** Pasting alone sends no request. Verify the host before clicking **Read Subscription**. The app does not save the URL. If only names match, review every local proxy before confirming. Different providers can reuse names. When in doubt, cancel and add the plan manually.
+**Subscription URLs may include access tokens. Keep them private, including when using an AI assistant.** Pasting alone sends no request. Verify the host before clicking **Read Subscription**. The app does not save the URL. If only names match, review every local proxy before confirming. Different providers can reuse names. When in doubt, go back to Plans and add the plan manually. **Enter Again** clears the current preview.
 
 ### Reset cycles
 
@@ -74,12 +78,14 @@ For example, after a reset on January 31, 2026, a monthly plan set to day 31 res
 
 ### Get help from an AI assistant
 
-1. Choose **Settings → Plans → Copy setup prompt**. For an existing plan, choose **Copy usage prompt** under **Usage**. Only instructions are copied.
+1. Open **Settings → Plans → More → AI Setup Guide…**. For an existing plan, choose **Adjust… → AI Guide…**. Review the guidance before copying the prompt. Closing the guide leaves your clipboard unchanged.
 2. Paste the prompt into an assistant you trust. You can stick to text guidance. The prompt asks the assistant to explain the risks, ask separately and wait for “Check once” before running one read-only query. **The assistant may upload or store the results.** These cover matches for all candidate sources or allowances, usage and status for all saved plans. Failed source queries may include a reason code and minimum version.
 3. Review the suggestions yourself. You decide whether to contact a provider and save changes. The prompt cannot restrict the assistant’s permissions. Its behavior depends on the model and tools it uses. You can leave CLI writes off. [Review the privacy risks](PRIVACY.md#english).
 
 ## Everyday use
 
+- **View and edit plans.** Click a name or usage amount in **Settings → Plans**. Details & Reset, Matching and Colors each save separately. Use the back button or ⌘[ to go up one level. Opening Settings again restores your current view.
+- **Change an allowance or reset cycle.** You can enter a new reading and save both together. Lowering the allowance below current usage without a new reading permanently discards the excess. If the billing period changes, leave usage blank to adjust later.
 - **Check balances.** Hover over the menu bar for balances and countdowns. Right-click or Control-click to refresh local readings or change styles. In the panel, hover over a bar for a daily budget or over a countdown for the exact reset time.
 - **Choose visible plans.** Drag to reorder plans under **Settings → Plans**. Click the pin to keep a plan visible. The menu bar shows the first three pinned plans in list order, or the first three plans if none are pinned.
 - **Alerts and login.** In **Settings → General**, choose alerts for low balances, high usage or exhausted allowances. You can also enable **Open at login**. Both notifications and Open at login are off by default.
@@ -89,15 +95,26 @@ For example, after a reset on January 31, 2026, a monthly plan set to day 31 res
 
 Click **Adjust** in the panel and enter your provider’s latest used or remaining amount for this cycle. The app calculates the other value. Surge must be available when you save so the app can count from this new starting point. Adjustments leave Surge statistics intact.
 
-To check online, choose **Adjust → More options…**. Under **Check with provider**, verify the host and click **Fetch usage**. This contacts just that source. Review the reading, time and difference before deciding whether to click **Apply reading**.
+In Settings, click **Adjust…** on a plan row or in its details. For plans matched by groups alone, **Check with Provider** is selected first. Opening the dialog only checks the source locally. If the source cannot be verified or the plan is ineligible, the dialog opens **Enter Manually** instead. If the row shows **Check Matching**, review the proxies first or click the name to adjust usage from the details.
+
+Hover over the usage amount to see the cycle, time zone and metering scope. Click the circled question mark to learn how other devices affect usage. The tip stays open when you move the pointer away. Click the question mark again, click outside or press Esc to close it.
+
+<details>
+<summary>See an example of manual adjustment</summary>
+
+![North has used 20 GiB of 100 GiB. The field for the provider reading is blank.](docs/images/manual-en.png)
+
+</details>
+
+You can also open the same dialog from **Adjust → More options…** in the panel and switch methods there. Under **Check with Provider**, verify the host and click **Fetch usage**. This contacts just that source. Review the reading, time and difference before deciding whether to click **Apply reading**.
 
 Byte readings take priority. If incomplete, the app may suggest amounts from Simplified Chinese, Traditional Chinese or English text in the same response. Verify the meaning and units before choosing **Fill in**. Existing values, including zero, are preserved. With only a balance, confirm the allowance before reviewing the calculated usage. Some providers label GiB as GB. Switching display units preserves bytes.
 
 ### Automatically adjust usage
 
-**Off by default for each plan.** Save the plan and set this cycle’s initial usage. In **Usage**, verify the host and extra request disclosure before enabling. This requires one dedicated HTTPS subscription without manually selected proxies, prefixes or mixed groups. Enabling only records the current update time. The switch saves separately and works offline to turn off, even with a draft. Retry a failed turn-off before restarting.
+**Off by default for each plan.** Save the plan and set this cycle’s initial usage. Click the plan name and choose **Automatic Adjustments → Enable Automatic Adjustments…**. Verify the host and extra request disclosure before confirming. This requires one dedicated HTTPS subscription without manually selected proxies, prefixes or mixed groups. Enabling only records the current update time. Upgrades keep valid permissions. While editing, use **Auto-Adjust · On** in the header to turn it off independently. Stop any fetch first. Discarding a draft won’t restore permission. If saving fails, checks pause for this run. Retry before restarting.
 
-- If the resource list format is unrecognized, check your Surge version. If no valid update time is available, check that the subscription updated successfully in Surge and no update is in progress. If enabling failed, try turning the switch on again. Enabled plans retry the local check automatically.
+- If the resource list format is unrecognized, check your Surge version. If no valid update time is available, check that the subscription updated successfully in Surge and no update is in progress. If enabling failed, try enabling again. Enabled plans retry the local check automatically.
 - After a successful scheduled or manual update in Surge, the app may send one extra GET. At most one automatic attempt per source every 24 hours, including failures. The provider sees your public IP and full path with query parameters. The app never triggers a Surge refresh. Sent requests cannot be recalled.
 - Each cycle requires an update **more than one hour after reset**. For a midnight reset, an update at 01:00:00 is skipped even if seen at 02:00. One at 01:00:01 may qualify. Previous-cycle, early and rate-limited events are never queued. Manual checks stay available.
 - The 24-hour interval starts at the last automatic attempt. If Surge updates daily at 08:00 and the app first sends a request at 08:01, the next day’s 08:00 update is skipped even if detected later. The next check may be on day three.
@@ -113,7 +130,7 @@ Under **Settings → Appearance**, choose System, Celadon, Tide, Dusk or Custom.
 
 ![Appearance settings. North and Lake follow the global theme. Pine uses its own color.](docs/images/appearance-en.png)
 
-Choose a plan under **Plan colors** or click its color dot in the plan list. Use the system color picker or a six-digit HEX value for the panel bar, menu bar progress and text. Low-contrast choices temporarily fall back to system colors. Switching themes keeps individual colors. Confirm **Use global for all** to clear them together.
+Choose a plan under **Plan colors** or click its color dot in the plan list. Hover over the dot to see whether the plan uses global or custom colors. Use the system color picker or a six-digit HEX value for the panel bar, menu bar progress and text. The preview identifies low-contrast colors temporarily replaced by system colors. Your choices are preserved. Switching themes keeps individual colors. Confirm **Use global for all** to clear them together.
 
 </details>
 
@@ -126,6 +143,8 @@ No account is required. Plan names, prefixes, readings and settings stay in a lo
 The built-in CLI needs no separate installation. Choose **Settings → General → Copy executable path**. Programs running under your macOS account can query usage by default. Enabling writes also lets them adjust usage. See the [Agent CLI reference](docs/DEVELOPMENT.md#agent-cli).
 
 ## Upgrade and uninstall
+
+Version 1.5.0 uses the same ledger format as 1.4.1. Your plans, settings, usage and valid permissions for automatic adjustments carry over.
 
 1. **Back up.** Quit Surge Quota and keep a copy of the old app. In Finder, press ⇧⌘G and enter `~/Library/Application Support/Surge Quota/`. Copy the entire folder to a safe place. All app copies under one macOS account share a ledger.
 2. **Upgrade.** [Verify the download](#install) and replace the app. Leave the data folder in place. Open the new version and check your plans, usage, reset cycles and settings.
@@ -144,7 +163,7 @@ The built-in CLI needs no separate installation. Choose **Settings → General �
 | Readings update slowly | The idle interval is about 60 seconds. At 1 MB/s or more across assigned proxies it drops to about 5 seconds, or 1 second with the panel open. It returns to idle after 15 seconds below the threshold. Click Refresh in the panel to check now. |
 | `—` or “Set starting usage” | Enter the current reading. If the Mac slept through a reset or sampling stopped, the app avoids assigning the entire gap to the new cycle. |
 | `!` or “Check usage” | Click the warning for details. Resolve proxy conflicts in Matching. For a counter gap, check usage. If only the live stream is unavailable, periodic sampling can continue. |
-| `Ⅱ` | Check that Surge is running, check the last sample time and click **Retry**. |
+| `Ⅱ` | **Last recorded** shows the most recent successful reading for this cycle. Check that Surge is running, check the last sample time and click **Retry**. |
 
 ## Build from source
 

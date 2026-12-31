@@ -6,7 +6,7 @@ import SwiftUI
 enum AgentGuide {
     case add, check
 
-    private static let executable = "/Applications/Surge Quota.app/Contents/MacOS/SurgeQuota"
+    fileprivate static let executable = "/Applications/Surge Quota.app/Contents/MacOS/SurgeQuota"
 
     func prompt(at path: String?, chinese: Bool = Locale.preferredLanguages.first?.hasPrefix("zh") == true) -> String {
         let add = self == .add
@@ -17,8 +17,8 @@ enum AgentGuide {
             "先点「从 Surge 导入」在本机识别。同一订阅来源只算一次，混合组不能可靠拆分时用「手动添加」核对归属。可选「读取所选额度和用量」。",
             "Start with Import from Surge for local matching. Count each subscription source once. If a mixed group cannot be split reliably, use Add Manually to review matching. Fetch Allowance & Usage is optional."
         ) : (
-            "打开套餐的「用量校准」。若「服务商核对」可用，请我核对来源后再决定是否点「读取用量」。对照读数、时间和差额，由我确认是否校准。不支持时可手动校准。",
-            "Open the plan’s Usage tab. If Check with provider is available, have me check the source before choosing Fetch usage. Compare the readings, time and difference. I decide whether to apply. Manual calibration also works."
+            "点套餐的「校准…」。若「服务商核对」可用，请我核对来源后再决定是否点「读取用量」。对照读数、时间和差额，由我确认是否校准。不支持时可手动校准。",
+            "Choose Adjust next to the plan. If Check with provider is available, have me check the source before choosing Fetch usage. Compare the readings, time and difference. I decide whether to apply. Manual calibration also works."
         )
         let base = chinese ? """
         请用中文指导我在 Mac 上用 Surge Quota \(goal.0)。直接给出界面操作，每次最多三步。无需我提供个人数据也要能继续。
@@ -58,29 +58,23 @@ struct AgentGuideRow: View {
     @State private var copied = false
     @State private var failed = false
 
-    private var notice: String {
-        switch guide {
-        case .add:
-            tr("只复制指引，不含套餐数据。助手可能按权限访问本机并将结果传到云端。请勿分享订阅链接或凭据。",
-               "Only instructions are copied, without plan data. An assistant may access your Mac and send results to the cloud. Never share subscription links or credentials.")
-        case .check:
-            tr("只复制指引，不含用量。可选查询涵盖全部已保存套餐，助手可能将结果传到云端。请勿分享订阅链接或凭据。",
-               "Only instructions are copied. The optional query covers all saved plans. Your assistant may send results to the cloud. Never share links or credentials.")
-        }
-    }
-
     var body: some View {
-        HStack(spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(guide == .add ? tr("AI 助手配置指引", "AI Setup Guide") : tr("AI 助手核对指引", "AI Usage Guide"),
+                  systemImage: "text.bubble")
+                .font(.headline)
             VStack(alignment: .leading, spacing: 4) {
-                Label(tr("使用 Agent 辅助配置", "Get help from an AI assistant"), systemImage: "text.bubble")
-                    .font(.callout.weight(.medium))
-                Text(notice)
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if failed {
-                    Text(tr("复制失败，请重试", "Copy failed. Try again.")).foregroundStyle(.orange)
+                Text(tr("只复制指引，不含套餐数据。", "Only instructions are copied, without plan data."))
+                if guide == .check, Bundle.main.executablePath == AgentGuide.executable {
+                    Text(tr("可选查询涵盖全部已保存套餐。", "The optional query covers all saved plans."))
                 }
+                Text(tr("助手可能上传结果，请勿分享订阅链接或凭据。",
+                        "Your assistant may upload results. Never share subscription links or credentials."))
             }
-            Spacer(minLength: 0)
+            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if failed {
+                Text(tr("复制失败，请重试", "Copy failed. Try again.")).foregroundStyle(.orange)
+            }
             Button {
                 let text = guide.prompt(at: Bundle.main.executablePath)
                 NSPasteboard.general.clearContents()

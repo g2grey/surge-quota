@@ -3,9 +3,8 @@ import QuotaCore
 
 struct PlanEditor: View {
     enum Page { case details, matching, usage, colors }
-    enum Prompt: Identifiable {
-        case confirm(String, Bool), providerZero, error(String)
-        var id: String { String(describing: self) }
+    enum Prompt {
+        case confirm(String, Bool), providerZero, error(String), abandonPreview, switchMethod, clearReading
     }
 
     @ObservedObject var model: PreferencesModel
@@ -19,11 +18,21 @@ struct PlanEditor: View {
     @State private var page: Page
     @State private var prompt: Prompt?
     @State private var discard = false
-    @State private var confirmingAutomatic = false
+    let backTitle: String
+    let target: SettingsTarget
+    @State private var checking: Bool
+    @State private var guide = false
+    @State private var includeReading = false
+    @State private var conflictUsage: Int64?
+    @State private var fallback: String?
+    @State private var initialLookup = true
+    @FocusState private var focused: Bool
+    private var isSheet: Bool { !isNew && page == .usage }
     @State private var saving = false
     @StateObject private var provider = ProviderSession()
 
     init(model: PreferencesModel, session: EditorSession, plan: Plan, stamp: EditStamp?, page: Page,
+         backTitle: String = "", target: SettingsTarget = .resume,
          finish: @escaping @MainActor () -> Void) {
         self.model = model
         self.bridge = model.bridge
@@ -31,30 +40,23 @@ struct PlanEditor: View {
         self.original = plan
         self.stamp = stamp
         self.finish = finish
+        self.backTitle = backTitle
+        self.target = target
+        _checking = State(initialValue: target.prefersProvider(plan))
         _draft = State(initialValue: PlanDraft(plan))
         _page = State(initialValue: page)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Label(isNew ? tr("添加套餐", "New Plan") : original.name, systemImage: "chart.bar.xaxis")
-                    .font(.headline)
-                    .lineLimit(1)
-                Spacer()
-                Picker(tr("编辑内容", "Edit"), selection: $page) {
-                    Text(tr("套餐", "Details")).tag(Page.details)
-                    Text(tr("节点归属", "Matching")).tag(Page.matching)
-                    Text(tr("用量校准", "Usage")).tag(Page.usage)
-                    Text(tr("配色", "Colors")).tag(Page.colors)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 368)
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
+            header
             Divider()
+            if bridge.paused.contains(original.id) {
+                Text(StopAutomatic.warning).font(.callout).foregroundStyle(.orange).padding(6)
+            }
+            if isSheet, let hint = bridge.hint {
+                Text(hint).font(.callout).padding(6)
+            }
             switch page {
             case .details:
                 details
@@ -71,8 +73,15 @@ struct PlanEditor: View {
             Divider()
             footer
         }
+        .background(Color(nsColor: .windowBackgroundColor))
         .disabled(bridge.busy || saving || (provider.preview != nil && provider.task != nil))
-        .alert(item: $prompt, content: alert)
+        .alert(promptTitle, isPresented: Binding(get: { prompt != nil }, set: { if !$0 { prompt = nil } }),
+               presenting: prompt, actions: promptActions) { choice in
+            switch choice {
+            case .confirm(let message, _), .error(let message): Text(message)
+            default: EmptyView()
+            }
+        }
         .onAppear {
             guard model.editor === session else { return }
             session.cancelProvider = { [provider, weak model = model] in
@@ -80,9 +89,11 @@ struct PlanEditor: View {
                 return provider.cancel(model)
             }
         }
+        .onChange(of: bridge.closeRequest) { _, _ in if isSheet { leave() } }
+        .onExitUnlessHelping(perform: leave, blocked: prompt != nil || discard || guide || bridge.confirming)
+        .discardChanges($discard, onDiscard: finish)
         .onChange(of: page) { _, page in
             if model.editor === session, page != .usage {
-                confirmingAutomatic = false
                 provider.cancel(model)
             }
         }
@@ -90,7 +101,45 @@ struct PlanEditor: View {
             model.report(session, dirty: draft.hasChanges(from: original))
             if model.editor === session, !draft.canCheckProvider(original) { provider.cancel(model) }
         }
-        .onChange(of: prompt != nil || discard || confirmingAutomatic) { _, showing in model.report(session, confirming: showing) }
+        .onChange(of: prompt != nil || discard) { _, showing in model.report(session, confirming: showing) }
+    }
+
+    private var title: String {
+        switch page {
+        case .details: tr("基本信息与周期", "Details & Reset")
+        case .matching: tr("节点归属", "Matching")
+        case .usage: isNew ? tr("初始用量", "Starting Usage") : tr("校准用量", "Adjust Usage")
+        case .colors: tr("配色", "Colors")
+        }
+    }
+
+    private var header: some View {
+        HStack {
+            if !isSheet {
+                BackButton(title: isNew && page != .details ? tr("上一步", "Previous") : backTitle) {
+                    if isNew && page != .details { page = page == .usage ? .matching : .details }
+                    else { leave() }
+                }
+            }
+            if isNew {
+                let step = page == .details ? 1 : page == .matching ? 2 : 3
+                Text(tr("添加套餐 · 第 \(step) 步，共 3 步", "New Plan · Step \(step) of 3")).foregroundStyle(.secondary)
+            }
+            if !isSheet { Spacer() }
+            Text(title).font(.headline).fixedSize()
+            if !isNew {
+                Text(original.name).lineLimit(1).help(original.name)
+                if isSheet { Spacer() }
+                StopAutomatic(model: model, bridge: bridge, plan: original, reading: provider.task != nil)
+            }
+        }.padding(.horizontal, 18).padding(.vertical, 13)
+    }
+
+    private func leave() {
+        guard !saving, !bridge.busy, !bridge.confirming, model.editor === session else { return }
+        if provider.preview != nil { prompt = .abandonPreview }
+        else if draft.hasChanges(from: original) { discard = true }
+        else { finish() }
     }
 
     private var details: some View {
@@ -105,9 +154,10 @@ struct PlanEditor: View {
                     hint(tr("简称与其他套餐重复，请调整以便在菜单栏中区分。",
                             "Another plan uses this label. Choose a distinct one for the menu bar."), warning: true)
                 }
-                Toggle(tr("置顶到菜单栏", "Pin to menu bar"), isOn: $draft.plan.pinned)
-                    .help(tr("菜单栏只显示排在最前的三个置顶套餐。", "The menu bar shows the first three pinned plans."))
-                LabeledContent(tr("总额度", "Allowance")) {
+                HStack(spacing: 4) {
+                    Text(tr("总额度", "Allowance"))
+                    InlineHelp(.allowance)
+                    Spacer()
                     TextField(tr("额度数值", "Amount"), text: $draft.limit, prompt: Text("0"))
                         .labelsHidden().multilineTextAlignment(.trailing).frame(width: 165)
                         .help(tr("服务商每个计费周期提供的总流量。", "The full allowance for each billing cycle."))
@@ -118,12 +168,22 @@ struct PlanEditor: View {
                     .labelsHidden().pickerStyle(.segmented).frame(width: 115)
                     .help(tr("切换单位换算数值，保持原有字节数。", "Convert units without changing the byte count."))
                 }
-                hint(UsageHelp.units)
-                if isNew { hint(UsageHelp.scope) }
-                hint(tr("1 GiB = 1,073,741,824 字节，1 GB = 1,000,000,000 字节。切换单位时数值会自动换算。",
-                        "1 GiB = 1,073,741,824 bytes. 1 GB = 1,000,000,000 bytes. Amounts convert automatically."))
             }
             ResetSection(plan: $draft.plan, monthlyDay: $draft.plan.day)
+            if !isNew && (changedCycle || original.quota != draft.value.quota || includeReading || !draft.reading.isEmpty) {
+                Section {
+                    if let conflictUsage, !changedCycle {
+                        LabeledContent(tr("最新已用", "Latest usage"), value: Amount.display(conflictUsage, in: draft.plan.unit))
+                    }
+                    Toggle(changedCycle ? tr("填写新周期用量", "Enter new cycle usage") : tr("同时更新本期用量", "Also adjust usage"),
+                           isOn: Binding(get: { includeReading }, set: { value in
+                        if !value && !draft.reading.isEmpty { prompt = .clearReading }
+                        else { includeReading = value }
+                    }))
+                    if includeReading { readingFields }
+                    else if changedCycle { hint(tr("稍后校准，保存后显示待校准。", "Adjust later. Usage will be uncalibrated.")) }
+                }
+            }
         }
         .formStyle(.grouped)
     }
@@ -158,97 +218,115 @@ struct PlanEditor: View {
     }
 
     private var calibration: some View {
-        let plan = draft.value
-        let unit = plan.unit
-        let old = model.usage[plan.id]
-        return Form {
-            if let stamp, draft.canCheckProvider(original) {
-                providerSection(stamp)
-                    .onAppear {
-                        if model.editor === session { provider.resolve(model, id: original.id, stamp: stamp) }
-                    }
-            } else if !isNew, draft.reading.isEmpty {
-                Section(tr("服务商核对", "Check with provider")) {
-                    if draft.hasChanges(from: original) {
-                        hint(tr("请先保存套餐更改，再核对服务商用量。", "Save changes before checking with your provider."))
-                    } else {
-                        hint(tr("核对需要独立的订阅组，且不能混用前缀或手选节点。你仍可手动校准。",
-                                "Checking requires one subscription source without prefixes or manually selected proxies. You can still calibrate manually."))
-                    }
+        Form {
+            if isNew {
+                Section(tr("确认套餐", "Review plan")) {
+                    LabeledContent(tr("套餐", "Plan"), value: draft.value.name)
+                    LabeledContent(tr("总额度", "Allowance"), value: Amount.display(draft.value.quota, in: draft.plan.unit))
+                    Text(cycleText + " · " + draft.plan.timeZone)
                 }
-            }
-            let calibrated = old != nil && bridge.issueAt[plan.id] == nil
-            AutomaticSection(bridge: bridge, plan: original, stamp: stamp, host: provider.host,
-                             eligible: stamp != nil && provider.task == nil && provider.preview == nil &&
-                                draft.canEnableAutomatic(original, host: provider.host, calibrated: calibrated),
-                             dirty: draft.hasChanges(from: original), calibrated: calibrated,
-                             resolving: provider.task != nil, previewing: provider.preview != nil,
-                             confirming: $confirmingAutomatic)
-            if !isNew {
-                Section { AgentGuideRow(guide: .check) }
-            }
-            Section(tr("本期读数", "Current cycle")) {
-                LabeledContent(tr("套餐", "Plan"), value: plan.name.isEmpty ? "—" : plan.name)
-                LabeledContent(tr("周期", "Period"), value: cycleText)
-                LabeledContent(tr("时区", "Time zone"), value: plan.timeZone)
-                LabeledContent(tr("总额度", "Allowance"), value: Amount.display(plan.quota, in: unit))
-                LabeledContent(changedCycle ? tr("原周期已用", "Previous cycle usage") : tr("校准前已用", "Previous usage"),
-                               value: old.map { Amount.display($0, in: unit) } ?? tr("待校准", "Not calibrated"))
-                if !changedCycle, !isNew {
-                    let current = Cycle(plan: plan, at: Date())
-                    if let date = bridge.issueAt[plan.id], current.start <= date, date < current.end {
-                        LabeledContent(old == nil ? tr("检测到错过重置", "Missed reset detected")
-                                       : tr("检测到计数中断", "Counter gap detected"),
-                                       value: timestamp(date, plan: plan))
-                    }
-                    if let date = bridge.calibratedAt[plan.id], current.start <= date, date < current.end {
-                        LabeledContent(tr("最近校准", "Last calibrated"), value: timestamp(date, plan: plan))
-                    }
+            } else {
+                let amount = model.usage[original.id].map { Amount.display($0, in: original.unit) } ?? tr("待校准", "Not calibrated")
+                let context = cycleText + " · " + original.timeZone + "\n" + UsageHelp.local
+                let label = bridge.sampleStatus == .current || model.usage[original.id] == nil
+                    ? tr("当前已用", "Current usage") : tr("上次记录", "Last recorded")
+                HStack(spacing: 4) {
+                    Text(label)
+                    InlineHelp(.usage)
+                    Spacer()
+                    Text(amount + " / " + Amount.display(original.quota, in: original.unit))
+                        .monospacedDigit()
+                        .help(context)
+                        .accessibilityHint(context)
                 }
-            }
-            Section(tr("手动校准", "Manual calibration")) {
-                Picker(tr("输入方式", "Enter"), selection: Binding(get: { draft.remaining }, set: { draft.setRemaining($0) })) {
-                    Text(tr("已用量", "Used")).tag(false)
-                    Text(tr("剩余量", "Remaining")).tag(true)
+                Picker(tr("校准方式", "Method"), selection: Binding(get: { checking }, set: switchMode)) {
+                    Text(tr("服务商核对", "Check with Provider")).tag(true)
+                    Text(tr("手动填写", "Enter Manually")).tag(false)
                 }.pickerStyle(.segmented)
-                .help(tr("可输入本期已用量或剩余量，另一项会自动换算。", "Enter used or remaining data and the other value is calculated."))
-                LabeledContent(draft.remaining ? tr("剩余量", "Remaining") : tr("已用量", "Used")) {
-                    TextField(tr("最新读数", "Reading"), text: $draft.reading, prompt: Text(tr("输入数值", "Enter amount")))
-                        .labelsHidden().multilineTextAlignment(.trailing).frame(width: 175)
-                        .help(tr("填服务商最新读数。未知请留空，零表示确实没有使用或没有余额。", "Enter the latest provider reading. Leave unknown amounts blank. Zero is a real reading."))
-                    Text(unit.rawValue)
-                }
-                hint(tr("1 GB 为 1,000,000,000 字节，1 GiB 为 1,073,741,824 字节。手填前请先选单位。",
-                        "1 GB is 1,000,000,000 bytes. 1 GiB is 1,073,741,824 bytes. Choose the unit first."))
-                if let used = draft.used {
-                    LabeledContent(tr("校准后已用", "New usage"), value: Amount.display(used, in: unit))
-                    LabeledContent(tr("校准后剩余", "New balance"), value: Amount.display(plan.quota - used, in: unit))
-                }
-                if changedCycle {
-                    hint(tr("本期范围已改变。请填写新周期用量，或留空稍后校准。",
-                            "Your billing period changed. Enter the new usage or leave blank to calibrate later."), warning: true)
-                } else if old == nil {
-                    hint(tr("可留空稍后校准。确认本期未使用时请输入 0 已用量。",
-                            "Leave blank to calibrate later. To start at zero usage, explicitly enter 0 under Used."))
+                .help(tr("服务商核对先在本机查找来源，点「读取用量」才会联网。",
+                         "The source is checked locally. Only Fetch usage contacts your provider."))
+            }
+            if checking, let stamp {
+                if draft.canCheckProvider(original) {
+                    providerSection(stamp)
+                        .onAppear {
+                            if model.editor === session, provider.message == nil, provider.suggestion == nil {
+                                provider.resolve(model, id: original.id, stamp: stamp)
+                            }
+                        }
                 } else {
-                    hint(tr("留空则沿用本期用量，最高为新额度。校准只影响此套餐，不会清空 Surge 统计。",
-                            "Leave blank to keep usage up to the new allowance. Only this plan changes. Surge counters stay intact."))
+                    Text(tr("需要独立订阅组，当前套餐可手动校准。", "A separate subscription group is required. Enter usage manually."))
+                    manualButton
                 }
+            } else {
+                Section {
+                    readingFields
+                    if isSheet, draft.reading.isEmpty {
+                        hint(tr("按服务商读数填写，未知请勿填 0。",
+                                "Enter your provider’s reading. Don’t enter 0 for an unknown amount."))
+                    } else if let error = inputError, isSheet { hint(error, warning: true) }
+                    if let fallback { hint(fallback, warning: true) }
+                    if isNew && draft.reading.isEmpty {
+                        hint(tr("可留空，稍后校准。未知请勿填 0。", "Leave blank to adjust later. Don’t enter 0 for an unknown amount."))
+                    }
+                }
+                .onAppear { focused = true }
             }
         }
         .formStyle(.grouped)
+        .onChange(of: provider.host) { _, host in if host != nil { initialLookup = false } }
+        .onChange(of: provider.message) { _, message in
+            guard case .more = target, initialLookup, let message, checking, provider.host == nil else { return }
+            fallback = message
+            switchMode(false)
+        }
     }
 
-    private func timestamp(_ date: Date, plan: Plan) -> String {
-        let format = Date.FormatStyle(date: .abbreviated, time: .standard,
-                                      timeZone: TimeZone(identifier: plan.timeZone) ?? .current)
-        return date.formatted(format)
+    private var manualButton: some View {
+        Button(tr("改为手动填写", "Enter Manually")) { switchMode(false) }
+    }
+
+    private func switchMode(_ next: Bool) {
+        guard next != checking, !bridge.busy else { return }
+        if !draft.reading.isEmpty || provider.preview != nil { prompt = .switchMethod; return }
+        changeMethod(next)
+    }
+
+    private func changeMethod(_ next: Bool) {
+        initialLookup = false
+        provider.cancel(model)
+        model.report(session, preview: false)
+        draft.reading = ""
+        if next { fallback = nil }
+        checking = next
+    }
+
+    @ViewBuilder private var readingFields: some View {
+        let unit = draft.plan.unit
+        let plan = draft.value
+        Picker(tr("输入方式", "Enter"), selection: Binding(get: { draft.remaining }, set: { draft.setRemaining($0) })) {
+            Text(tr("已用量", "Used")).tag(false)
+            Text(tr("剩余量", "Remaining")).tag(true)
+        }.pickerStyle(.segmented)
+        .help(tr("可输入本期已用量或剩余量，另一项会自动换算。", "Enter used or remaining data and the other value is calculated."))
+        LabeledContent(draft.remaining ? tr("剩余量", "Remaining") : tr("已用量", "Used")) {
+            TextField(tr("最新读数", "Reading"), text: $draft.reading, prompt: Text(tr("输入数值", "Enter amount")))
+                .focused($focused).labelsHidden().multilineTextAlignment(.trailing).frame(width: 175)
+                .help(draft.remaining
+                      ? tr("填 0 表示本期额度已用尽。", "Enter 0 only if no data remains.")
+                      : tr("填 0 表示本期尚未使用。", "Enter 0 only if no data has been used this cycle."))
+            Text(unit.rawValue)
+        }
+        if let used = draft.used {
+            LabeledContent(tr("校准后剩余", "New balance"), value: Amount.display(plan.quota - used, in: unit))
+            LabeledContent(tr("校准后已用", "New usage"), value: Amount.display(used, in: unit))
+        }
     }
 
     private func providerSection(_ stamp: EditStamp) -> some View {
         let id = original.id
         let unit = original.unit
-        return Section(tr("服务商核对", "Check with provider")) {
+        return Section {
             if provider.task != nil {
                 HStack {
                     ProgressView().controlSize(.small)
@@ -256,55 +334,71 @@ struct PlanEditor: View {
                          : provider.preview == nil ? tr("正在读取用量…", "Fetching usage…") : tr("正在保存…", "Saving…"))
                     Spacer()
                     if provider.preview == nil {
-                        Button(tr("停止", "Stop")) { provider.cancel(model) }
+                        Button(tr("停止", "Stop")) {
+                            initialLookup = false
+                            provider.cancel(model)
+                        }
                     }
                 }
+                if bridge.automatic.contains(id), provider.preview == nil {
+                    hint(StopAutomatic.stopFirst)
+                }
             } else if let host = provider.host {
-                LabeledContent(tr("当前订阅来源", "Current source"), value: host)
+                VStack(alignment: .leading, spacing: 6) {
+                    LabeledContent(tr("当前订阅来源", "Current source")) {
+                        Text(verbatim: host).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let preview = provider.preview {
+                        LabeledContent(tr("读取时间", "Fetched"), value: preview.date.formatted(date: .abbreviated, time: .standard))
+                    }
+                }
                 if let preview = provider.preview {
-                    LabeledContent(tr("读取时间", "Fetched"), value: preview.date.formatted(date: .abbreviated, time: .standard))
-                    LabeledContent(tr("服务商已用", "Provider usage"), value: Amount.display(preview.used, in: unit))
                     if let local = provider.previous {
-                        let delta = preview.used - local
-                        LabeledContent(tr("与读取时本机用量之差", "Difference from local reading"),
-                                       value: Amount.difference(delta, in: unit))
+                        HStack(alignment: .top, spacing: 12) {
+                            reading(tr("服务商已用", "Provider usage"), Amount.display(preview.used, in: unit))
+                            reading(tr("读取时本机已用", "Local usage at fetch"), Amount.display(local, in: unit))
+                            reading(tr("与本机之差", "Difference"), Amount.difference(preview.used - local, in: unit))
+                        }
+                    } else {
+                        LabeledContent(tr("服务商已用", "Provider usage"), value: Amount.display(preview.used, in: unit))
                     }
-                    hint(UsageHelp.scope)
-                    DisclosureGroup(tr("多设备用量", "Multiple devices")) { hint(UsageHelp.devices) }
-                    if preview.overLimit {
-                        hint(tr("服务商读数超过总额，将按额度耗尽处理。",
-                                "Usage exceeds the allowance. The balance will be zero."), warning: true)
+                    VStack(alignment: .leading, spacing: 5) {
+                        if preview.overLimit {
+                            hint(tr("服务商读数超过总额，将按额度耗尽处理。",
+                                    "Usage exceeds the allowance. The balance will be zero."), warning: true)
+                        }
+                        hint(tr("服务商计费可能延迟，也可能包含其他设备用量。确认时会补计读取后可核实的本机新增流量。",
+                                "Billing may lag or include other devices. Applying adds verified local usage since this reading."))
                     }
-                    hint(tr("服务商计费可能延迟。保存时会加上读取后确认的本机新增流量。",
-                            "Billing may lag. Verified local usage since this reading will be added when saved."))
                     HStack {
                         Button(tr("确认并校准", "Apply reading")) {
                             if preview.used == 0 { prompt = .providerZero }
                             else { provider.apply(model, id: id, finish: finish) }
                         }.buttonStyle(.borderedProminent)
-                        Button(tr("放弃读数", "Discard reading")) { provider.cancel(model) }
+                        Button(tr("放弃读数", "Discard reading")) { prompt = .abandonPreview }
                             .help(tr("保留原用量。已发出的请求无法撤回。", "Keep the previous usage. The request already sent cannot be recalled."))
                     }
                 } else {
                     HStack {
-                        hint(tr("请核对当前来源。点击后仅访问该订阅一次，不保存链接。",
-                                "Check this source first. Fetch contacts it once without saving the URL."))
+                        hint(tr("请核对来源。仅读取一次，服务商可见出口 IP 和请求路径（含查询参数）。",
+                                "Verify the host. One request exposes your public IP, path and query to the provider."))
                         Spacer()
                         Button(tr("读取用量", "Fetch usage")) { provider.read(model, id: id) }
                             .help(tr("仅访问上方来源一次，确认前不会修改用量。", "Contact this source once. Usage changes only after you confirm."))
                     }
                 }
             } else {
-                HStack {
+                VStack(alignment: .leading, spacing: 10) {
                     if let text = provider.suggestion {
                         TextSuggestion(suggestion: text, quota: original.quota, unit: unit) {
                             guard draft.reading.isEmpty, let used = text.usage(quota: original.quota) else { return }
+                            changeMethod(false)
                             draft.setRemaining(false)
                             draft.reading = Amount.text(used, factor: unit.bytes)
                         }
                     }
                     if let message = provider.message { hint(message, warning: true) }
-                    Spacer()
+                    manualButton
                     Button(tr("重新核对来源", "Check source again")) { provider.resolve(model, id: id, stamp: stamp) }
                         .help(tr("从当前 Surge 配置重新识别来源，不联系服务商。", "Identify the current source locally without contacting the provider."))
                 }
@@ -312,9 +406,31 @@ struct PlanEditor: View {
         }
     }
 
+    private func reading(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.callout).foregroundStyle(.secondary)
+            Text(value).font(.headline.monospacedDigit())
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
+    }
+
     private var inputError: String? {
-        if isNew, draft.staleReading() { return PlanDraft.staleMessage }
+        if isNew, page == .details { return draft.basicsError }
+        if isNew, page == .matching {
+            var match = draft
+            match.reading = ""
+            return match.validationError ?? prefixError
+        }
+        if draft.readingCycleChanged { return tr("周期已调整，请清空并重新填写用量。", "Cycle changed. Clear and re-enter usage.") }
+        if draft.staleReading() { return PlanDraft.staleMessage }
+        if includeReading && draft.reading.isEmpty { return tr("请填写用量", "Enter usage") }
         if let error = draft.validationError { return error }
+        return isNew || page == .matching ? prefixError : nil
+    }
+
+    private var prefixError: String? {
         let names = Set(model.nodes.map(\.name))
         if draft.value.prefixes.contains(where: names.contains) {
             return tr("完整节点名请改用手动选择", "Select exact node names in Matching instead")
@@ -327,28 +443,32 @@ struct PlanEditor: View {
             if saving {
                 ProgressView().controlSize(.small)
                 Text(tr("正在保存…", "Saving…"))
-            } else if let error = inputError {
-                Text(error).foregroundStyle(.secondary)
-            } else {
+            } else if let error = inputError, !isSheet {
+                Text(error).foregroundStyle(.orange).font(.callout)
+            } else if isNew && page == .usage {
                 status
             }
-            Spacer()
-            Button(tr("取消", "Cancel")) {
-                if draft.hasChanges(from: original) { discard = true } else { finish() }
+            if isSheet {
+                Button(tr("AI 助手指引…", "AI Guide…")) { guide = true }
+                    .help(tr("查看并复制核对指引，不会自动发送数据。", "View and copy the usage guide. No data is sent."))
+                    .popover(isPresented: $guide) { AgentGuideRow(guide: .check).frame(width: 390).padding() }
             }
-            .keyboardShortcut(.cancelAction)
-            .discardChanges($discard, onDiscard: finish)
+            Spacer()
+            if isSheet || (isNew && page != .details) {
+                Button(isSheet ? tr("取消", "Cancel") : tr("取消添加", "Cancel Setup"), action: leave)
+            }
             if isNew && (page == .details || page == .matching) {
                 Button(tr("下一步", "Next")) {
                     page = page == .matching ? .usage : .matching
                 }
-                .disabled(page == .details && (draft.value.name.isEmpty || draft.value.quota <= 0 || draft.plan.fixedReset?.valid == false))
+                .disabled(inputError != nil)
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
-            } else {
-                Button(draft.used == nil ? tr("保存", "Save") : tr("保存并校准", "Save & Calibrate")) {
-                    let allowance = isNew ? nil : draft.allowanceWarning(previous: model.usage[original.id], changedCycle: changedCycle)
-                    let changes = warnings(allowance: allowance)
+            } else if !checking {
+                Button(saveTitle) {
+                    let allowance = isNew ? nil : draft.allowanceWarning(previous: conflictUsage ?? model.usage[original.id], changedCycle: changedCycle)
+                    let changes = Self.warnings(draft: draft, original: original, page: page, isNew: isNew,
+                                                model: model, changedCycle: changedCycle, allowance: allowance)
                     if changes.isEmpty { save(allowTruncation: false) }
                     else { prompt = .confirm(changes.joined(separator: "\n\n"), allowance != nil) }
                 }
@@ -359,6 +479,12 @@ struct PlanEditor: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 13)
+    }
+
+    private var saveTitle: String {
+        if isNew { return tr("添加套餐", "Add Plan") }
+        if isSheet { return tr("确认校准", "Adjust Usage") }
+        return draft.used == nil ? tr("保存", "Save") : tr("保存并校准", "Save & Calibrate")
     }
 
     private var status: some View {
@@ -374,12 +500,13 @@ struct PlanEditor: View {
         .font(.callout).foregroundStyle(.secondary)
     }
 
-    private func warnings(allowance: String?) -> [String] {
+    static func warnings(draft: PlanDraft, original: Plan, page: Page, isNew: Bool,
+                         model: PreferencesModel, changedCycle: Bool, allowance: String?) -> [String] {
         let plan = draft.value
         var lines: [String] = []
         if !isNew {
             if let allowance { lines.append(allowance) }
-            if changedCycle {
+            if changedCycle && (model.usage[original.id] != nil || draft.used != nil) {
                 lines.append(draft.used.map {
                     let amount = Amount.display($0, in: plan.unit)
                     return tr("本期范围已改变。请确认新周期已用量为 \(amount)。",
@@ -388,12 +515,16 @@ struct PlanEditor: View {
                         "The billing period changed. Saving discards previous usage and requires recalibration."))
             }
             if plan.prefixes != original.prefixes || plan.groupIDs != original.groupIDs || plan.nodeIDs != original.nodeIDs {
+                if model.bridge.automatic.contains(plan.id) {
+                    lines.append(tr("更改归属将关闭自动校准。", "Changing matching will turn off automatic adjustments."))
+                }
                 lines.append(tr("新归属仅影响此后的流量，不转移历史用量。", "New matches affect future traffic only. Past usage will not move."))
             }
         }
         if draft.used == 0 {
             lines.append(tr("本期已用量将清零。", "Usage for this cycle will reset to zero."))
         }
+        guard isNew || page == .matching else { return lines }
         let match = MatchPreview(plan: plan, others: model.plans, nodes: model.nodes)
         if match.matched.isEmpty {
             lines.append(tr("当前没有匹配节点。匹配成功前无法记录新增用量。",
@@ -409,19 +540,43 @@ struct PlanEditor: View {
         return lines
     }
 
-    private func alert(_ choice: Prompt) -> Alert {
+    private var promptTitle: String {
+        switch prompt {
+        case .confirm: tr("保存「\(draft.value.name)」？", "Save “\(draft.value.name)”?")
+        case .providerZero: tr("服务商已用量为零，确认校准？", "Apply zero provider usage?")
+        case .error: tr("未保存", "Not saved")
+        case .abandonPreview, .switchMethod, .clearReading:
+            provider.preview != nil
+                ? tr("放弃本次读数？本机用量不会改变。", "Discard this reading? Local usage will not change.")
+                : tr("放弃已输入的用量？", "Discard entered usage?")
+        case nil: ""
+        }
+    }
+
+    @ViewBuilder private func promptActions(_ choice: Prompt) -> some View {
         switch choice {
-        case .confirm(let message, let allowTruncation):
-            return Alert(title: Text(tr("保存「\(draft.value.name)」？", "Save “\(draft.value.name)”?")),
-                         message: Text(message), primaryButton: .default(Text(tr("保存", "Save"))) { save(allowTruncation: allowTruncation) },
-                         secondaryButton: .cancel(Text(tr("取消", "Cancel"))))
-        case .providerZero:
-            return Alert(title: Text(tr("服务商已用量为零，确认校准？", "Apply zero provider usage?")),
-                         primaryButton: .destructive(Text(tr("确认校准", "Apply"))) { provider.apply(model, id: original.id, finish: finish) },
-                         secondaryButton: .cancel(Text(tr("取消", "Cancel"))))
-        case .error(let message):
-            return Alert(title: Text(tr("未保存", "Not saved")), message: Text(message),
-                         dismissButton: .default(Text(tr("好", "OK"))))
+        case .confirm, .providerZero:
+            Button(tr("取消", "Cancel"), role: .cancel) {}.keyboardShortcut(.defaultAction)
+            if case .confirm(_, let allowTruncation) = choice {
+                Button(saveTitle, role: .destructive) { save(allowTruncation: allowTruncation) }
+            } else {
+                Button(tr("确认校准", "Apply"), role: .destructive) {
+                    provider.apply(model, id: original.id, finish: finish)
+                }
+            }
+        case .abandonPreview, .switchMethod, .clearReading:
+            Button(provider.preview == nil ? tr("继续编辑", "Keep Editing") : tr("继续核对", "Keep Reviewing"),
+                   role: .cancel) {}.keyboardShortcut(.defaultAction)
+            Button(tr("放弃", "Discard"), role: .destructive) {
+                switch choice {
+                case .abandonPreview: finish()
+                case .switchMethod: changeMethod(!checking)
+                case .clearReading: draft.reading = ""; includeReading = false
+                default: break
+                }
+            }
+        case .error:
+            Button(tr("好", "OK"), role: .cancel) {}
         }
     }
 
@@ -441,6 +596,10 @@ struct PlanEditor: View {
             do {
                 try await model.onSave(plan, used, stamp, allowTruncation)
                 finish()
+            } catch let conflict as AllowanceConflict {
+                conflictUsage = conflict.used
+                prompt = .error(draft.allowanceWarning(previous: conflict.used, changedCycle: false)
+                    ?? tr("用量已变化，请重新确认。", "Usage changed. Review again."))
             } catch {
                 prompt = .error(error.localizedDescription)
             }

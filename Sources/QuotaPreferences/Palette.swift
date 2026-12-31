@@ -79,20 +79,35 @@ public enum Palette {
         return 0.2126 * linear(c.redComponent) + 0.7152 * linear(c.greenComponent) + 0.0722 * linear(c.blueComponent)
     }
 
-    private static func readable(_ hex: String?, dark: Bool, minimum: Double) -> NSColor? {
-        guard let c = color(hex), let appearance = NSAppearance(named: dark ? .darkAqua : .aqua) else { return nil }
+    struct ResolvedColor {
+        let color: NSColor
+        let lowContrast: Bool
+    }
+
+    static func resolve(_ slot: ColorSlot, in scheme: PlanAppearance, dark: Bool) -> ResolvedColor {
+        let system: NSColor = switch slot {
+        case .bar: .systemTeal
+        case .menuBar: dark ? .systemMint : .systemTeal
+        case .text: .labelColor
+        }
+        // A system selection or an unavailable color isn't evidence of low contrast.
+        let fallback = ResolvedColor(color: system, lowContrast: false)
+        guard let c = color(slot.choice(in: scheme, dark: dark)),
+              let appearance = NSAppearance(named: dark ? .darkAqua : .aqua) else { return fallback }
         var background: NSColor?
         appearance.performAsCurrentDrawingAppearance {
             background = NSColor.windowBackgroundColor.usingColorSpace(.sRGB)
         }
-        guard let background else { return nil }
+        guard let background else { return fallback }
         let a = luminance(c), b = luminance(background)
-        return (max(a,b) + 0.05) / (min(a,b) + 0.05) >= minimum ? c : nil
+        let minimum = slot == .text ? 4.5 : 3
+        let lowContrast = (max(a,b) + 0.05) / (min(a,b) + 0.05) < minimum
+        return ResolvedColor(color: lowContrast ? system : c, lowContrast: lowContrast)
     }
 
     public static func text(_ plan: Plan, dark: Bool, options: Options = Options()) -> NSColor {
         let scheme = plan.appearance ?? options.colors(for: plan.id)
-        return readable(scheme.text, dark: dark, minimum: 4.5) ?? .labelColor
+        return resolve(.text, in: scheme, dark: dark).color
     }
 
     public static func bar(_ plan: Plan, menu: Bool, dark: Bool, pace: Pace = .normal,
@@ -105,7 +120,6 @@ public enum Palette {
             }
         }
         let scheme = plan.appearance ?? options.colors(for: plan.id)
-        let selected = menu && !scheme.followsBar ? scheme.menuBar : scheme.panelColor(dark: dark)
-        return readable(selected, dark: dark, minimum: 3) ?? (dark && menu ? .systemMint : .systemTeal)
+        return resolve(menu ? .menuBar : .bar, in: scheme, dark: dark).color
     }
 }

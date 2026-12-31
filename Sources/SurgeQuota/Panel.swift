@@ -24,6 +24,9 @@ struct Panel: View {
                         Rectangle().fill(.regularMaterial)
                         VStack(spacing: 12) {
                             Text(tr("放弃未保存的更改？", "Discard unsaved changes?")).font(.headline)
+                            if controller.quittingWithPause {
+                                Text(Controller.pauseRisk).font(.callout).fixedSize(horizontal: false, vertical: true)
+                            }
                             HStack {
                                 Button(tr("放弃更改", "Discard changes"), role: .destructive) {
                                     controller.resolvePending(discard: true)
@@ -49,7 +52,8 @@ struct Panel: View {
                 Button { controller.refresh() } label: {
                     Image(systemName: "arrow.clockwise").frame(width: 22, height: 22)
                 }.buttonStyle(.borderless).disabled(!controller.access.canRefresh)
-                    .help(tr("刷新", "Refresh")).accessibilityLabel(tr("刷新", "Refresh"))
+                    .help(tr("刷新本机用量", "Refresh local usage"))
+                    .accessibilityLabel(tr("刷新本机用量", "Refresh local usage"))
                 Button { controller.showSettings() } label: {
                     Image(systemName: "gearshape").frame(width: 22, height: 22)
                 }.buttonStyle(.borderless).disabled(!controller.access.canNavigate)
@@ -68,11 +72,14 @@ struct Panel: View {
                 ? tr("实时监听暂停，定时采样仍在运行", "Live stream paused · periodic updates active") : nil) {
                 HStack {
                     Image(systemName: "exclamationmark.circle")
-                    Text(note).lineLimit(3)
+                    Text(note).lineLimit(3).help(note)
                     Spacer()
                     if controller.problem == nil && controller.warning != nil {
-                        Button(tr("设置", "Settings")) { controller.showMatching() }
-                            .buttonStyle(.link).disabled(!controller.access.canNavigate)
+                        Button(controller.matchingTarget == .plans ? tr("查看套餐", "View plans")
+                                                                  : tr("检查归属", "Review matching")) {
+                            controller.showMatching()
+                        }
+                        .buttonStyle(.link).fixedSize().disabled(!controller.access.canNavigate)
                     } else {
                         Button(tr("重试", "Retry")) { controller.refresh() }
                             .buttonStyle(.link).disabled(!controller.access.canRefresh)
@@ -111,13 +118,13 @@ struct Panel: View {
                 }.padding(.horizontal, 17).padding(.top, 9).font(.callout).foregroundStyle(.secondary)
             }
             HStack {
-                if controller.state.ledger.plans.isEmpty {
-                    Text(tr("添加套餐后开始监测", "Monitoring starts after adding a plan"))
-                } else if let last = controller.lastSuccess ?? controller.state.ledger.accounts.values.compactMap(\.sampledAt).max() {
-                    Image(systemName: controller.problem == nil ? "clock" : "pause.circle")
-                    Text(tr("最近采样", "Last sample"))
-                    Text(last, format: .dateTime.hour().minute().second()).monospacedDigit().help(last.formatted())
-                } else { Text(tr("等待首次采样", "Waiting for first sample")) }
+                if !controller.state.ledger.plans.isEmpty {
+                    if let last = controller.lastSuccess ?? controller.state.ledger.accounts.values.compactMap(\.sampledAt).max() {
+                        Image(systemName: controller.problem == nil ? "clock" : "pause.circle")
+                        Text(tr("最近采样", "Last sample"))
+                        Text(last, format: .dateTime.hour().minute().second()).monospacedDigit().help(last.formatted())
+                    } else { Text(tr("等待首次采样", "Waiting for first sample")) }
+                }
                 Spacer()
                 Button(tr("退出", "Quit")) { NSApp.terminate(nil) }.buttonStyle(.plain).disabled(controller.access.quit == .blocked)
             }
@@ -134,6 +141,7 @@ struct Panel: View {
                          missing: controller.missing.contains(plan.id),
                          reliable: controller.problem == nil && controller.lastSuccess != nil,
                          options: controller.state.options,
+                         keepEditor: controller.access.keepEditor,
                          expanded: expanded == plan.id && model.quick == nil,
                          feedback: model.quick == nil && model.quickError == nil && controller.panelFeedback?.planID == plan.id
                             ? controller.panelFeedback?.message : nil,
@@ -142,13 +150,13 @@ struct Panel: View {
                          dismissReview: { controller.automatic.dismiss(plan.id) },
                          applyReview: { Task { await controller.automatic.confirm(plan.id) } },
                          toggle: { expanded = expanded == plan.id ? nil : plan.id },
-                         open: { controller.showSettings(editID: plan.id, matching: $0) }) {
+                         open: { controller.showSettings($0 ? .matching(plan.id) : .provider(plan.id)) }) {
                     expanded = nil
-                    if controller.access.keepEditor { controller.showSettings(editID: plan.id) }
+                    if controller.access.keepEditor { controller.showSettings(.more(plan.id)) }
                     else { controller.beginQuick(plan) }
                 }.disabled(model.quick != nil || !controller.access.canNavigate || controller.automatic?.submitting != nil)
                 if model.quick == plan.id {
-                    QuickCalibration(model: model) { controller.showSettings(editID: plan.id) }
+                    QuickCalibration(model: model) { controller.showSettings(.more(plan.id)) }
                         .id("quick")
                 }
             }
@@ -161,6 +169,7 @@ struct MeterRow: View {
     var missing = false
     var reliable = true
     var options = Options()
+    var keepEditor = false
     var expanded = false
     var feedback: String?
     var review: AutomaticReview?
@@ -203,6 +212,8 @@ struct MeterRow: View {
                     Text(tr("消耗偏快", "Ahead of pace")).foregroundStyle(.orange)
                 }
                 Button(tr("校准", "Adjust"), action: calibrate).buttonStyle(.link)
+                    .help(keepEditor ? tr("请先完成设置中的操作", "Finish the current task in Settings first")
+                                     : tr("在这里直接填写已用量或剩余量", "Enter used or remaining data here"))
             }
             ViewThatFits(in: .horizontal) {
                 HStack { balance.fixedSize(); Spacer(minLength: 4); timeLeft.fixedSize() }
@@ -295,24 +306,19 @@ private struct ReviewDetails: View {
     @State private var confirmZero = false
 
     var body: some View {
-        let delta = review.provider - review.local
-        let amount = String(Amount.difference(delta, in: unit).dropFirst())
         VStack(alignment: .leading, spacing: 6) {
             if review.overLimit {
                 Text(tr("服务商用量已超额，以下读数和差额按总额度封顶。",
                         "Provider usage exceeded the allowance. Usage and the difference are capped."))
             }
-            Text(delta > 0 ? tr("服务商用量比本机估算多 \(amount)，暂未调整。",
-                                "Provider usage is \(amount) higher. No adjustment was made.")
-                          : tr("服务商用量比本机估算少 \(amount)，暂未调整。",
-                               "Provider usage is \(amount) lower. No adjustment was made."))
+            Text(tr("尚未调整", "No adjustment made"))
             LabeledContent(review.overLimit ? tr("服务商已用（封顶）", "Provider usage (capped)") : tr("服务商已用", "Provider usage"),
                            value: Amount.display(review.provider, in: unit))
             LabeledContent(tr("本机估算", "Local estimate"), value: Amount.display(review.local, in: unit))
             LabeledContent(tr("订阅更新", "Subscription updated"), value: review.update.formatted())
             LabeledContent(tr("实际核对", "Checked"), value: review.checked.formatted())
-            Text(tr("服务商可能延迟计费或计入其他设备。应用读数时会补入核对后可确认的本机增量。",
-                    "Billing may lag or include other devices. Applying adds verified local usage since this check."))
+            Text(tr("服务商计费可能延迟，也可能包含其他设备用量。确认时会补计核对后可核实的本机新增流量。",
+                    "Billing may lag or include other devices. Applying the reading adds verified local usage since this check."))
                 .foregroundStyle(.secondary)
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 HStack {

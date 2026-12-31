@@ -10,6 +10,9 @@ struct ThemeSection: View {
     @State private var pending: PlanAppearance?
 
     var body: some View {
+        let previews = (0..<3).map { index in
+            ColorPreview(plan: sample(index), options: options, dark: scheme == .dark, ratio: [0.86, 0.68, 0.5][index])
+        }
         Section {
             HStack(spacing: 8) {
                 ForEach(ColorTheme.allCases, id: \.self) { theme in
@@ -17,14 +20,13 @@ struct ThemeSection: View {
                 }
             }
             HStack(spacing: 16) {
-                ForEach(0..<3) { index in
-                    ColorPreview(plan: sample(index), options: options, ratio: [0.86, 0.68, 0.5][index])
-                }
+                Text(tr("示例用量", "Sample usage")).font(.callout).foregroundStyle(.secondary).fixedSize()
+                ForEach(previews.indices, id: \.self) { previews[$0] }
             }
             .accessibilityLabel(tr("示例用量预览", "Sample usage preview"))
-            Text(tr("示例用量 · 多色主题按套餐分色，排序不换色。切换主题会保留单独配色。",
-                    "Sample usage. Colors stay with plans when reordered. Switching themes preserves individual colors."))
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if options.theme == .custom, let notice = previews.first?.contrastNotice {
+                Text(notice).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         } header: {
             Text(tr("全局主题", "Global theme"))
         }
@@ -39,6 +41,7 @@ struct ThemeSection: View {
                 pending = colors
                 customizing = false
             }
+            .onChange(of: bridge.closeRequest) { _, _ in customizing = false }
         }
     }
 
@@ -105,8 +108,8 @@ private extension ColorTheme {
         switch self {
         case .system: tr("保留原有的系统青色和薄荷色。", "Use the original system teal and mint.")
         case .celadon: tr("推荐默认配色，所有套餐使用同一组青绿色。", "Recommended default. One adaptive green for every plan.")
-        case .tide: tr("按套餐分配蓝、青、紫三种颜色。", "Give plans distinct blue, teal and purple bars.")
-        case .dusk: tr("按套餐分配石蓝、玫瑰和苔绿。", "Give plans muted blue, rose and moss bars.")
+        case .tide: tr("按套餐分配蓝、青、紫，排序不换色。", "Blue, teal and purple stay with each plan when reordered.")
+        case .dusk: tr("按套餐分配石蓝、玫瑰和苔绿，排序不换色。", "Blue, rose and moss stay with each plan when reordered.")
         case .custom: tr("统一设置流量条、菜单栏进度条和文字颜色。", "Customize both bars and menu text for all plans following the theme.")
         }
     }
